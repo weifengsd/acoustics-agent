@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal, Mapping, Sequence
 
 import numpy as np
 
@@ -27,6 +28,7 @@ from pyacoustics.solvers.external_io import (
     read_at_bty,
     read_at_irc,
     read_at_mod,
+    read_at_mod_frequency_sets,
     read_at_mod_metadata,
     read_at_mod_wavenumbers,
     read_at_matlab_script_summary,
@@ -50,12 +52,77 @@ from pyacoustics.solvers.external_io import (
     write_at_source_beam_pattern,
 )
 
+FileFormatEvidenceKind = Literal[
+    "at_interoperability",
+    "real_file_parse",
+    "synthetic_roundtrip",
+    "inventory",
+]
+
+FILE_FORMAT_EVIDENCE_KINDS: tuple[FileFormatEvidenceKind, ...] = (
+    "at_interoperability",
+    "real_file_parse",
+    "synthetic_roundtrip",
+    "inventory",
+)
+
+_INVENTORY_ROW_KINDS = frozenset(
+    {
+        "at_matlab_script_inventory_parse",
+        "at_fortran_source_inventory_parse",
+    }
+)
+
+_REAL_PARSE_ROW_KINDS = frozenset(
+    {
+        "at_ssp2d_read",
+        "at_ssp3d_read",
+        "at_ram_in_summary_parse",
+    }
+)
+
+
+def classify_file_format_evidence(row: Mapping[str, object]) -> FileFormatEvidenceKind:
+    """Classify a format row by the evidence it contributes.
+
+    The file-format matrix intentionally mixes compatibility probes and source
+    inventory.  Reporting them separately prevents a large source inventory
+    from being mistaken for numerical solver parity.
+    """
+
+    kind = str(row.get("kind") or "")
+    case = str(row.get("case") or "")
+    if kind in _INVENTORY_ROW_KINDS:
+        return "inventory"
+    if kind in _REAL_PARSE_ROW_KINDS or "-real-" in case:
+        if kind.endswith("_roundtrip"):
+            return "at_interoperability"
+        return "real_file_parse"
+    if kind == "at_field_flp_roundtrip":
+        return "at_interoperability"
+    return "synthetic_roundtrip"
+
+
+def summarize_file_format_evidence(rows: Sequence[Mapping[str, object]]) -> dict[FileFormatEvidenceKind, int]:
+    """Return stable evidence-kind counts for a file-format benchmark matrix."""
+
+    counts: dict[FileFormatEvidenceKind, int] = {kind: 0 for kind in FILE_FORMAT_EVIDENCE_KINDS}
+    for row in rows:
+        counts[classify_file_format_evidence(row)] += 1
+    return counts
+
 
 @dataclass(frozen=True)
 class ATFileFormatBenchmarkMatrix:
     """AT file-format round-trip benchmark rows."""
 
     rows: tuple[BenchmarkRow, ...]
+
+    @property
+    def evidence_counts(self) -> dict[FileFormatEvidenceKind, int]:
+        """Return coverage split by real interoperability, parsing, and inventory."""
+
+        return summarize_file_format_evidence(self.rows)
 
 
 _CANONICAL_FLP_SAMPLES = (
@@ -745,22 +812,35 @@ def _project_root() -> Path:
 
 
 def _resolve_optional_sample(root: Path, relative_path: Path) -> Path | None:
-    candidate = root / relative_path
-    return candidate if candidate.exists() else None
+    candidates = (
+        root / relative_path,
+        root.parent / "at" / relative_path,
+    )
+    return next((candidate for candidate in candidates if candidate.exists()), None)
 
 
 def _resolve_at_tests_root(root: Path) -> Path | None:
-    candidate = root / "tests"
-    return candidate if candidate.exists() else None
+    candidates = (
+        root.parent / "at" / "tests",
+        root / "tests",
+    )
+    return next((candidate for candidate in candidates if candidate.exists()), None)
 
 
 def _resolve_at_matlab_root(root: Path) -> Path | None:
-    candidate = root / "Matlab"
-    return candidate if candidate.exists() else None
+    candidates = (
+        root.parent / "at" / "Matlab",
+        root / "Matlab",
+    )
+    return next((candidate for candidate in candidates if candidate.exists()), None)
 
 
 def _resolve_at_source_root(root: Path) -> Path | None:
-    return root if (root / "misc").exists() else None
+    candidates = (
+        root.parent / "at",
+        root,
+    )
+    return next((candidate for candidate in candidates if (candidate / "misc").exists()), None)
 
 
 def _flp_case_name(path: Path) -> str:
@@ -835,15 +915,33 @@ def _mod_metadata_multi_medium_case(work_dir: Path) -> BenchmarkRow:
 
 def _mod_metadata_complex_halfspace_case(work_dir: Path) -> BenchmarkRow:
     z_bins = np.array([0.0, 20.0, 40.0, 60.0], dtype=np.float32)
-    modes = np.array(
-        [
-            [1.0 + 0.0j, 0.4 + 0.2j, 0.1 + 0.0j, 0.0 + 0.0j],
-            [0.0 + 0.0j, 0.1 - 0.1j, 0.4 + 0.2j, 0.8 + 0.0j],
-            [0.1 + 0.0j, 0.2 + 0.05j, 0.3 - 0.1j, 0.4 + 0.0j],
-        ],
+    modes = np.stack(
+        (
+            np.array(
+                [
+                    [1.0 + 0.0j, 0.4 + 0.2j, 0.1 + 0.0j, 0.0 + 0.0j],
+                    [0.0 + 0.0j, 0.1 - 0.1j, 0.4 + 0.2j, 0.8 + 0.0j],
+                    [0.1 + 0.0j, 0.2 + 0.05j, 0.3 - 0.1j, 0.4 + 0.0j],
+                ],
+                dtype=np.complex64,
+            ),
+            np.array(
+                [
+                    [0.9 + 0.1j, 0.35 + 0.25j, 0.15 + 0.05j, 0.0 + 0.0j],
+                    [0.05 + 0.0j, 0.15 - 0.08j, 0.45 + 0.25j, 0.75 + 0.05j],
+                    [0.15 + 0.02j, 0.25 + 0.1j, 0.35 - 0.08j, 0.45 + 0.03j],
+                ],
+                dtype=np.complex64,
+            ),
+        )
+    )
+    wavenumbers = np.array(
+        (
+            [0.15 + 0.001j, 0.12 + 0.002j, 0.1 + 0.003j],
+            [0.30 + 0.002j, 0.24 + 0.004j, 0.2 + 0.006j],
+        ),
         dtype=np.complex64,
     )
-    wavenumbers = np.array([0.15 + 0.001j, 0.12 + 0.002j, 0.1 + 0.003j], dtype=np.complex64)
     metadata = {
         "freq_vec": [25.0, 50.0],
         "media": [
@@ -882,15 +980,26 @@ def _mod_roundtrip_row(
     wavenumbers: np.ndarray,
     metadata: dict,
 ) -> BenchmarkRow:
+    parsed_mode_sets = read_at_mod_frequency_sets(mod_path)
     parsed_modes, parsed_z = read_at_mod(mod_path)
     parsed_wavenumbers = read_at_mod_wavenumbers(mod_path)
     parsed_metadata = read_at_mod_metadata(mod_path)
     parsed_media = tuple(parsed_metadata.get("media") or ())
     expected_media = tuple(metadata.get("media") or ())
+    expected_mode_sets = (modes,) if modes.ndim == 2 else tuple(modes)
+    expected_wavenumber_sets = (wavenumbers,) if wavenumbers.ndim == 1 else tuple(wavenumbers)
+    mode_sets_match = len(parsed_mode_sets) == len(expected_mode_sets) and all(
+        _array_matches(expected_modes, parsed_set.modes)
+        for expected_modes, parsed_set in zip(expected_mode_sets, parsed_mode_sets)
+    )
+    wavenumber_sets_match = len(parsed_mode_sets) == len(expected_wavenumber_sets) and all(
+        _array_matches(expected_wavenumbers, parsed_set.wavenumbers_1pm)
+        for expected_wavenumbers, parsed_set in zip(expected_wavenumber_sets, parsed_mode_sets)
+    )
     checks = {
-        "modes": _array_matches(modes, parsed_modes),
+        "modes": mode_sets_match,
         "z_bins": _array_matches(z_bins, parsed_z),
-        "wavenumbers": _array_matches(wavenumbers, parsed_wavenumbers),
+        "wavenumbers": wavenumber_sets_match,
         "freq_vec": _array_matches(np.asarray(metadata["freq_vec"], dtype=np.float64), parsed_metadata.get("freq_vec")),
         "media_count": parsed_metadata.get("nmedia") == len(metadata["media"]),
         "media_materials": tuple(medium.get("material") for medium in parsed_media) == tuple(
@@ -908,7 +1017,7 @@ def _mod_roundtrip_row(
             np.asarray([medium.get("rho", 0.0) for medium in expected_media], dtype=np.float64),
             np.asarray([medium.get("rho", 0.0) for medium in parsed_media], dtype=np.float64),
         ),
-        "mode_count": parsed_metadata.get("mode_count") == modes.shape[0],
+        "mode_count": parsed_metadata.get("mode_count") == expected_mode_sets[0].shape[0],
         "top_bc": parsed_metadata.get("top", {}).get("bc") == metadata["top"]["bc"],
         "top_c_p": _complex_close(parsed_metadata.get("top", {}).get("c_p"), metadata["top"]["c_p"]),
         "top_c_s": _complex_close(parsed_metadata.get("top", {}).get("c_s"), metadata["top"]["c_s"]),
@@ -937,6 +1046,7 @@ def _mod_roundtrip_row(
         ),
         "file_format_unmatched_fields": ",".join(unmatched),
         "mod_mode_count": int(parsed_metadata.get("mode_count") or 0),
+        "mod_mode_set_count": len(parsed_mode_sets),
         "mod_media_count": int(parsed_metadata.get("nmedia") or 0),
         "mod_frequency_count": int(parsed_metadata.get("nfreq") or 0),
         "mod_depth_sample_count": int(parsed_z.size),
@@ -2533,6 +2643,16 @@ def run_at_file_format_benchmark_matrix(
         for relative_path in _CANONICAL_SHD_SAMPLES:
             source_path = root / relative_path
             if not source_path.exists():
+                rows.append(
+                    {
+                        "case": "shd-roundtrip-real-" + "-".join(relative_path.with_suffix("").parts),
+                        "kind": "at_shd_roundtrip",
+                        "passed": False,
+                        "skipped": True,
+                        "failure_count": 1,
+                        "failures": f"AT .shd sample not found: {source_path}",
+                    }
+                )
                 continue
             rows.append(_shd_real_sample_roundtrip_row(relative_path, source_path, work_dir))
         for relative_path in _OPTIONAL_REAL_SHD_SAMPLES:
@@ -2549,6 +2669,16 @@ def run_at_file_format_benchmark_matrix(
         for relative_path in _CANONICAL_BATHYMETRY_3D_SAMPLES:
             source_path = root / relative_path
             if not source_path.exists():
+                rows.append(
+                    {
+                        "case": "bathymetry-3d-roundtrip-real-" + "-".join(relative_path.with_suffix("").parts),
+                        "kind": "at_bathymetry_3d_roundtrip",
+                        "passed": False,
+                        "skipped": True,
+                        "failure_count": 1,
+                        "failures": f"AT 3D .bty sample not found: {source_path}",
+                    }
+                )
                 continue
             rows.append(_bathymetry_3d_real_sample_roundtrip_row(relative_path, source_path, work_dir))
         for relative_path in _OPTIONAL_REAL_BATHYMETRY_3D_SAMPLES:
@@ -2602,19 +2732,39 @@ def run_at_file_format_benchmark_matrix(
         for relative_path, expected in _CANONICAL_PRT_SAMPLES:
             source_path = root / relative_path
             if not source_path.exists():
+                rows.append(
+                    {
+                        "case": "prt-parse-real-" + "-".join(relative_path.with_suffix("").parts),
+                        "kind": "at_prt_parse",
+                        "passed": False,
+                        "skipped": True,
+                        "failure_count": 1,
+                        "failures": f"AT .prt sample not found: {source_path}",
+                    }
+                )
                 continue
             rows.append(_prt_real_sample_parse_row(relative_path, source_path, expected))
         for relative_path, expected in _OPTIONAL_REAL_PRT_SAMPLES:
             source_path = _resolve_optional_sample(root, relative_path)
             if source_path is not None:
                 rows.append(_prt_real_sample_parse_row(relative_path, source_path, expected))
-    matrix_rows = evaluate_benchmark_rows(rows, thresholds) if thresholds is not None else tuple(rows)
+    evidence_rows = tuple(
+        {
+            **row,
+            "file_format_evidence_kind": classify_file_format_evidence(row),
+        }
+        for row in rows
+    )
+    matrix_rows = evaluate_benchmark_rows(evidence_rows, thresholds) if thresholds is not None else evidence_rows
     return ATFileFormatBenchmarkMatrix(rows=tuple(matrix_rows))
 
 
 __all__ = [
     "ATFileFormatBenchmarkMatrix",
+    "FILE_FORMAT_EVIDENCE_KINDS",
     "at_field_flp_smoke_thresholds",
     "at_file_format_smoke_thresholds",
+    "classify_file_format_evidence",
     "run_at_file_format_benchmark_matrix",
+    "summarize_file_format_evidence",
 ]

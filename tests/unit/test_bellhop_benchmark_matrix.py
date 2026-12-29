@@ -176,6 +176,7 @@ def test_run_bellhop_benchmark_matrix_collects_tl_arrival_and_ray_rows(monkeypat
     assert matrix.rows[0]["case"] == "munk-coherent"
     assert matrix.rows[0]["run_type"] == "S"
     assert matrix.rows[0]["tl_mae_db"] == 1.0
+    assert matrix.rows[0]["benchmark_threshold_source"] == "suite"
     assert not matrix.rows[0]["passed"]
     assert "tl_mae_db=1 > 0.75" in matrix.rows[0]["failures"]
     assert matrix.rows[1]["kind"] == "arrival"
@@ -183,6 +184,7 @@ def test_run_bellhop_benchmark_matrix_collects_tl_arrival_and_ray_rows(monkeypat
     assert matrix.rows[1]["method"] == "eigenray"
     assert matrix.rows[1]["run_type"] == "AB   3"
     assert matrix.rows[1]["matched_count"] == 1
+    assert matrix.rows[1]["benchmark_threshold_source"] == "case"
     assert matrix.rows[1]["passed"]
     assert matrix.rows[1]["delay_mae_s"] == 0.004999999999999893
     assert matrix.rows[2]["kind"] == "ray"
@@ -206,3 +208,28 @@ def test_run_bellhop_benchmark_matrix_collects_tl_arrival_and_ray_rows(monkeypat
     assert calls[5] == ("ray-native", {"trace_range_m": 550.0})
     assert calls[6] == ("ray-at", "E", "/global/bin")
     assert calls[7] == ("e-ray-native", {"max_arrivals": 7, "beam_shape": "hat", "trace_range_m": 550.0})
+
+
+def test_run_bellhop_benchmark_matrix_selects_thresholds_by_kind(monkeypatch):
+    monkeypatch.setattr(
+        bellhop_matrix_module.tl_parity,
+        "run_at_tl_grid",
+        lambda *_args, **_kwargs: np.array([[40.0]]),
+    )
+    monkeypatch.setattr(
+        bellhop_matrix_module.tl_parity,
+        "compute_native_tl_grid",
+        lambda *_args, **_kwargs: np.array([[41.0]]),
+    )
+
+    matrix = run_bellhop_benchmark_matrix(
+        (BellhopBenchmarkCase("kind-selected", "tl", _bellhop_config()),),
+        thresholds={
+            "tl": BenchmarkThresholds(max_values={"tl_mae_db": 0.5}),
+            "arrival": BenchmarkThresholds(min_values={"matched_count": 1.0}),
+            "ray": BenchmarkThresholds(min_values={"matched_count": 1.0}),
+        },
+    )
+
+    assert not matrix.rows[0]["passed"]
+    assert "tl_mae_db=1 > 0.5" in matrix.rows[0]["failures"]

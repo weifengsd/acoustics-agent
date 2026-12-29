@@ -14,7 +14,28 @@ from pyacoustics.schema import (
 from pyacoustics.solvers.bellhop.boundary import reflect_ray_amp, reflect_ray_amp_vectors
 from pyacoustics.solvers.bellhop.core import PyBellhop
 from pyacoustics.solvers.bellhop.step import step2d_kinematic_dynamic
-from pyacoustics.solvers.bellhop.tracer import trace_beam_ray, trace_single_ray
+from pyacoustics.solvers.bellhop.tracer import (
+    _c_linear_step_to_next_ssp_node,
+    trace_beam_ray,
+    trace_single_ray,
+)
+
+def _assert_recorded_gradient_jump(traced, axis, node, gradient_jump):
+    r,z,c,_,p,q,_,_,_,_,n,_,xi,zeta=traced
+    coordinate=z if axis=="depth" else r
+    changed=np.flatnonzero(np.abs(p[:n]-1.)>1e-9)
+    assert changed.size
+    i=int(changed[0])
+    assert abs(coordinate[i]-node) < 1.
+    ratio=xi[i]/zeta[i] if axis=="depth" else zeta[i]/xi[i]
+    normal=xi[i] if axis=="depth" else zeta[i]
+    tangent=zeta[i] if axis=="depth" else xi[i]
+    expected=1.-q[i]*ratio*gradient_jump*(2.*normal-ratio*tangent)/c[i]
+    np.testing.assert_allclose(p[i],expected,rtol=1e-12,atol=1e-12)
+    # These test profiles have zero smooth curvature in the new cell.
+    np.testing.assert_allclose(p[i+1],p[i],rtol=1e-12,atol=1e-12)
+    assert q[i]>0 and q[i+1]>q[i]
+
 
 class TestBoundaryReflection:
     """Tests for the ray tracer with boundary reflections in an isovelocity waveguide."""
@@ -38,6 +59,17 @@ class TestBoundaryReflection:
         self.h = 1.0       # step size 1m
         self.r_max = 500.0  # trace out to 500m range
         self.max_steps = 10000
+
+    def test_c_linear_node_reduction_uses_at_minimum_step_for_near_node(self):
+        """AT keeps a near SSP-node event with its minimum step size."""
+        reduced = _c_linear_step_to_next_ssp_node(
+            500.0,
+            99.9,
+            1.0,
+            np.array([0.0, 100.0, 200.0]),
+        )
+
+        assert np.isclose(reduced, 0.5)
 
     def test_pybellhop_bottom_type_overrides_default_halfspace(self):
         """Native Bellhop should honor schema bottom vacuum/rigid options."""
@@ -78,6 +110,25 @@ class TestBoundaryReflection:
         assert rigid.bot_c_s == 0.0
         assert elastic.bot_c == 1700.0
         assert elastic.bot_c_s == 600.0
+
+    def test_pybellhop_applies_source_beam_pattern_at_launch(self):
+        config = SimulationConfig(
+            project="source beam pattern",
+            frequency=100.0,
+            environment=EnvironmentModel(
+                ssp=SSPModel(type="c-linear", data=[SSPLayer(0.0, 1500.0), SSPLayer(100.0, 1500.0)]),
+                surface=BoundaryCondition(type="vacuum", depth=0.0),
+                bottom=BoundaryCondition(type="rigid", depth=100.0),
+            ),
+            geometry=GeometryModel(
+                source=SourceModel(depths=[50.0], beam_pattern=[(-10.0, -20.0), (10.0, 0.0)]),
+                receivers=ReceiverModel(ranges=[100.0], depths=[50.0]),
+            ),
+            solver=BellhopConfig(angles=(-10.0, 10.0), num_beams=3, step_size=5.0),
+        )
+
+        rays = PyBellhop(config).run_ray_tracing()
+        np.testing.assert_allclose([abs(ray[2][0]) for ray in rays], [0.1, 0.55, 1.0])
 
     def test_horizontal_ray_no_bounce(self):
         """A horizontal ray at mid-depth should never hit a boundary."""
@@ -423,8 +474,8 @@ class TestBoundaryReflection:
             self.max_steps,
         )
 
-        plain_r, plain_z, _, plain_tau, _, plain_q, _, _, _, plain_bot, plain_n, _ = plain
-        shifted_r, shifted_z, _, shifted_tau, _, shifted_q, _, _, _, shifted_bot, shifted_n, _ = shifted
+        plain_r, plain_z, _, plain_tau, _, plain_q, _, _, _, plain_bot, plain_n, _, _, _ = plain
+        shifted_r, shifted_z, _, shifted_tau, _, shifted_q, _, _, _, shifted_bot, shifted_n, _, _, _ = shifted
         plain_bottom_idx = int(np.flatnonzero(plain_bot[:plain_n] > 0)[0])
         shifted_bottom_idx = int(np.flatnonzero(shifted_bot[:shifted_n] > 0)[0])
 
@@ -479,9 +530,14 @@ class TestBoundaryReflection:
             self.max_steps,
         )
 
-        assert np.isclose(z_path[1], 40.0, atol=1.0e-8)
+        # Two-stage reduction can approach the interface over several steps;
+        # the required invariant is event order, not a linearly clipped first point.
+        interface_hits = np.flatnonzero(np.isclose(z_path[:n_pts], 40.0, rtol=0., atol=1.0e-8))
+        bottom_hits = np.flatnonzero(np.isclose(z_path[:n_pts], 60.0, rtol=0., atol=1.0e-8))
+        assert 20.0 < z_path[1] <= 40.0
+        assert interface_hits.size and bottom_hits.size
+        assert interface_hits[0] < bottom_hits[0]
         assert n_bounces >= 1
-        assert np.any(np.isclose(z_path[:n_pts], 60.0, atol=1.0e-8))
 
     def test_ray_lands_on_quad_2d_depth_interface(self):
         """Q SSP depth-grid interfaces are ReduceStep2D events."""
@@ -598,26 +654,8 @@ class TestBoundaryReflection:
         c0 = 1505.0
         xi0 = np.cos(np.radians(alpha)) / c0
         zeta0 = np.sin(np.radians(alpha)) / c0
-
-        full = step2d_kinematic_dynamic(
-            h, 0.0, z0, xi0, zeta0, 0.0, 1.0, 0.0,
-            0, z_arr, c_arr, self.c_coeffs,
-            self.empty_range,
-        )
-        r_new, z_new, xi_new, zeta_new, tau_new, p_new, q_new, _ = full
-        frac = (40.0 - z0) / (z_new - z0)
-        xi_int = xi0 + frac * (xi_new - xi0)
-        zeta_int = zeta0 + frac * (zeta_new - zeta0)
-        p_uncorrected = 1.0 + frac * (p_new - 1.0)
-        q_int = frac * q_new
-        c_int = 1510.0
         dc_old = (1510.0 - 1500.0) / 40.0
         dc_new = (1530.0 - 1510.0) / 160.0
-        grad_jump_z = dc_new - dc_old
-        cnjump = grad_jump_z * xi_int
-        csjump = grad_jump_z * zeta_int
-        rn = (xi_int / zeta_int) * (2.0 * cnjump - (xi_int / zeta_int) * csjump) / c_int
-        expected_p = p_uncorrected - q_int * rn
 
         traced = trace_beam_ray(
             0.0, z0, alpha,
@@ -635,12 +673,7 @@ class TestBoundaryReflection:
             self.empty_range,
             self.max_steps,
         )
-        _, z_path, _, _, p_path, q_path, _, _, _, _, n_pts, _ = traced
-        interface_idx = int(np.flatnonzero(np.isclose(z_path[:n_pts], 40.0, atol=1.0e-8))[0])
-
-        assert np.isclose(p_path[interface_idx], expected_p)
-        assert not np.isclose(p_path[interface_idx], p_uncorrected)
-        assert np.isclose(q_path[interface_idx], q_int)
+        _assert_recorded_gradient_jump(traced,"depth",40.,dc_new-dc_old)
 
     def test_beam_ray_applies_quad_2d_depth_interface_gradient_jump_to_p(self):
         """Q SSP depth-grid interfaces apply the Step2D dynamic-ray p jump."""
@@ -662,25 +695,8 @@ class TestBoundaryReflection:
         xi0 = np.cos(np.radians(alpha)) / c0
         zeta0 = np.sin(np.radians(alpha)) / c0
 
-        full = step2d_kinematic_dynamic(
-            h, 0.0, z0, xi0, zeta0, 0.0, 1.0, 0.0,
-            3, z_arr, c_arr, c_matrix,
-            ssp_r,
-        )
-        r_new, z_new, xi_new, zeta_new, tau_new, p_new, q_new, _ = full
-        frac = (40.0 - z0) / (z_new - z0)
-        xi_int = xi0 + frac * (xi_new - xi0)
-        zeta_int = zeta0 + frac * (zeta_new - zeta0)
-        p_uncorrected = 1.0 + frac * (p_new - 1.0)
-        q_int = frac * q_new
-        c_int = 1510.0
         dc_old = (1510.0 - 1500.0) / 40.0
         dc_new = (1530.0 - 1510.0) / 160.0
-        grad_jump_z = dc_new - dc_old
-        cnjump = grad_jump_z * xi_int
-        csjump = grad_jump_z * zeta_int
-        rn = (xi_int / zeta_int) * (2.0 * cnjump - (xi_int / zeta_int) * csjump) / c_int
-        expected_p = p_uncorrected - q_int * rn
 
         traced = trace_beam_ray(
             0.0, z0, alpha,
@@ -698,12 +714,7 @@ class TestBoundaryReflection:
             ssp_r,
             self.max_steps,
         )
-        _, z_path, _, _, p_path, q_path, _, _, _, _, n_pts, _ = traced
-        interface_idx = int(np.flatnonzero(np.isclose(z_path[:n_pts], 40.0, atol=1.0e-8))[0])
-
-        assert np.isclose(p_path[interface_idx], expected_p)
-        assert not np.isclose(p_path[interface_idx], p_uncorrected)
-        assert np.isclose(q_path[interface_idx], q_int)
+        _assert_recorded_gradient_jump(traced,"depth",40.,dc_new-dc_old)
 
     def test_beam_ray_lands_on_earlier_ssp_interface_before_later_boundary(self):
         """Dynamic rays keep the SSP interface event before a later reflection."""
@@ -728,9 +739,12 @@ class TestBoundaryReflection:
             self.empty_range,
             self.max_steps,
         )
-        _, z_path, _, _, _, _, _, _, _, bot_bnc, n_pts, n_bounces = traced
+        _, z_path, _, _, _, _, _, _, _, bot_bnc, n_pts, n_bounces, _, _ = traced
 
-        assert np.isclose(z_path[1], 40.0, atol=1.0e-8)
+        nodes=np.flatnonzero(np.isclose(z_path[:n_pts],40.,rtol=0.,atol=1e-8))
+        bounces=np.flatnonzero(bot_bnc[:n_pts]>0)
+        assert nodes.size and bounces.size and nodes[0]<bounces[0]
+        assert 20.<z_path[1]<=40.
         assert n_bounces >= 1
         assert np.any(bot_bnc[:n_pts] > 0)
 
@@ -755,7 +769,7 @@ class TestBoundaryReflection:
             self.empty_range,
             self.max_steps,
         )
-        r_path, z_path, _, _, _, _, _, _, _, bot_bnc, n_pts, n_bounces = traced
+        r_path, z_path, _, _, _, _, _, _, _, bot_bnc, n_pts, n_bounces, _, _ = traced
 
         assert np.isclose(r_path[1], 50.0, atol=1.0e-8)
         assert z_path[1] < 60.0
@@ -782,7 +796,7 @@ class TestBoundaryReflection:
             ssp_r,
             self.max_steps,
         )
-        r_path, z_path, _, _, _, _, _, _, top_bnc, bot_bnc, n_pts, n_bounces = traced
+        r_path, z_path, _, _, _, _, _, _, top_bnc, bot_bnc, n_pts, n_bounces, _, _ = traced
 
         assert n_bounces == 0
         assert np.isclose(r_path[1], 50.0, atol=1.0e-8)
@@ -809,26 +823,8 @@ class TestBoundaryReflection:
         xi0 = np.cos(np.radians(alpha)) / c0
         zeta0 = np.sin(np.radians(alpha)) / c0
 
-        full = step2d_kinematic_dynamic(
-            h, 0.0, z0, xi0, zeta0, 0.0, 1.0, 0.0,
-            3, z_arr, c_arr, c_matrix,
-            ssp_r,
-        )
-        r_new, z_new, xi_new, zeta_new, tau_new, p_new, q_new, _ = full
-        frac = 50.0 / r_new
-        xi_int = xi0 + frac * (xi_new - xi0)
-        zeta_int = zeta0 + frac * (zeta_new - zeta0)
-        p_uncorrected = 1.0 + frac * (p_new - 1.0)
-        q_int = frac * q_new
-        c_int = 1500.0
         dc_old = 0.0
         dc_new = (1510.0 - 1500.0) / 50.0
-        grad_jump_r = dc_new - dc_old
-        cnjump = grad_jump_r * zeta_int
-        csjump = grad_jump_r * xi_int
-        rm = zeta_int / xi_int
-        rn = rm * (2.0 * cnjump - rm * csjump) / c_int
-        expected_p = p_uncorrected - q_int * rn
 
         traced = trace_beam_ray(
             0.0, z0, alpha,
@@ -846,12 +842,7 @@ class TestBoundaryReflection:
             ssp_r,
             self.max_steps,
         )
-        r_path, _, _, _, p_path, q_path, _, _, _, _, n_pts, _ = traced
-        interface_idx = int(np.flatnonzero(np.isclose(r_path[:n_pts], 50.0, atol=1.0e-8))[0])
-
-        assert np.isclose(p_path[interface_idx], expected_p)
-        assert not np.isclose(p_path[interface_idx], p_uncorrected)
-        assert np.isclose(q_path[interface_idx], q_int)
+        _assert_recorded_gradient_jump(traced,"range",50.,dc_new-dc_old)
 
     def test_beam_ray_lands_on_profile_node_before_same_point_reflection(self):
         """Dynamic rays tie-break profile nodes before same-point reflection."""
@@ -875,7 +866,7 @@ class TestBoundaryReflection:
             self.empty_range,
             self.max_steps,
         )
-        r_path, z_path, _, _, _, _, _, _, _, bot_bnc, n_pts, n_bounces = traced
+        r_path, z_path, _, _, _, _, _, _, _, bot_bnc, n_pts, n_bounces, _, _ = traced
 
         assert np.allclose(r_path[1:3], [50.0, 50.0], atol=1.0e-8)
         assert np.allclose(z_path[1:3], [50.0, 50.0], atol=1.0e-8)

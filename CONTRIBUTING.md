@@ -41,4 +41,4 @@ Include the configuration, solver mode, Python version, platform, expected behav
 
 ## Licensing
 
-By contributing original code, you agree that it may be distributed under the repository's MIT License. Do not copy third-party implementation code into the MIT-licensed package. Third-party fixtures must retain their original license and be documented in `THIRD_PARTY_NOTICES.md`.
+By contributing original code, you agree that it may be distributed under the repository's GNU General Public License v3.0 or later (`GPL-3.0-or-later`). Third-party fixtures must retain their original license and be documented in `THIRD_PARTY_NOTICES.md`.

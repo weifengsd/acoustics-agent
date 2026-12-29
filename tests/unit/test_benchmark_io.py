@@ -235,6 +235,7 @@ def test_benchmark_fieldnames_include_file_format_metrics_before_custom_fields()
             "sample_count": 32,
             "file_format_roundtrip_ok": True,
             "file_format_read_ok": True,
+            "file_format_evidence_kind": "at_interoperability",
             "file_format_path": "tests/3DAtlantic/lant.flp",
             "file_format_scalar_match_count": 21,
             "file_format_array_match_count": 11,
@@ -331,6 +332,8 @@ def test_benchmark_fieldnames_include_file_format_metrics_before_custom_fields()
     assert fields.index("file_format_roundtrip_ok") < fields.index("file_format_path")
     assert fields.index("file_format_roundtrip_ok") < fields.index("file_format_read_ok")
     assert fields.index("file_format_read_ok") < fields.index("file_format_path")
+    assert fields.index("file_format_read_ok") < fields.index("file_format_evidence_kind")
+    assert fields.index("file_format_evidence_kind") < fields.index("file_format_path")
     assert fields.index("file_format_path") < fields.index("file_format_scalar_match_count")
     assert fields.index("file_format_array_match_count") < fields.index("env_model_family")
     assert fields.index("env_model_family") < fields.index("env_title")

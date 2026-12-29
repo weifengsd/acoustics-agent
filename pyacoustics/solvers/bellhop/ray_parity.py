@@ -99,14 +99,7 @@ def _beam_records(
     *,
     trace_range_m: float | None = None,
 ) -> list[ATRayRecord]:
-    native_config = config
-    if trace_range_m is not None:
-        receiver_ranges = list(config.geometry.receivers.ranges)
-        if receiver_ranges and float(trace_range_m) > max(receiver_ranges):
-            native_config = copy.deepcopy(config)
-            native_config.geometry.receivers.ranges = [*receiver_ranges, float(trace_range_m)]
-
-    beam = PyBellhop(native_config).run_beam_tracing()
+    beam = PyBellhop(config).run_beam_tracing(trace_range_m=trace_range_m)
     records: list[ATRayRecord] = []
     for ray_idx in range(int(beam["num_beams"])):
         npts = int(beam["ray_npts"][ray_idx])
@@ -180,7 +173,7 @@ def _raw_eigenray_hit_segment_indices(
         sigma_seg = max(abs(q_start), abs(q_end)) / q0 / abs(rayt_r)
         if beam_shape == "gaussian":
             local_lambda = float(ray_c[i]) / float(frequency)
-            sigma_floor = min(0.2 * float(frequency) * float(ray_tau[i + 1]), np.pi * local_lambda)
+            sigma_floor = min(0.2 * float(frequency) * float(np.real(ray_tau[i + 1])), np.pi * local_lambda)
             radius_max = beam_window * max(sigma_seg, sigma_floor)
         else:
             radius_max = sigma_seg
@@ -204,7 +197,7 @@ def _raw_eigenray_hit_segment_indices(
         sigma = abs(q_int / q0)
         if beam_shape == "gaussian":
             local_lambda = float(ray_c[i]) / float(frequency)
-            sigma_floor = min(0.2 * float(frequency) * float(ray_tau[i + 1]), np.pi * local_lambda)
+            sigma_floor = min(0.2 * float(frequency) * float(np.real(ray_tau[i + 1])) / local_lambda, np.pi * local_lambda)
             sigma1 = max(sigma, sigma_floor)
             in_beam = n_dist < beam_window * sigma1 and sigma1 > 0.0
         else:

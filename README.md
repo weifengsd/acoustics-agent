@@ -1,97 +1,123 @@
-# acoustics-agent
+# acoustics-agent (`v2.2.0`)
 
-`acoustics-agent` is a Python-native underwater acoustic simulation framework. It provides Bellhop-style 2D ray tracing, Bellhop3D-style propagation, Kraken-style normal modes, acoustic postprocessing, Acoustics Toolbox (AT) file I/O, and reproducible AT/native parity benchmarks.
+**A Python-native, physics-aware underwater acoustic simulation & AI agent engine.**
 
-[Chinese README](README_ZH.md) | [User guide](docs/usage.md) | [Architecture](docs/architecture.md) | [Validation](docs/validation.md)
+[中文说明](README_ZH.md) · [Technical Whitepaper (EN)](docs/whitepaper/whitepaper_en.md) · [技术白皮书 (ZH)](docs/whitepaper/whitepaper_zh.md) · [Agent Roadmap](docs/architecture/agent_roadmap.md) · [Documentation](docs/index.md) · [Cross-Model TL Report](docs/benchmarks/forward_tl_comparison_2026_12_06/report.md) · [Changelog](CHANGELOG.md)
 
-## Highlights
+Official website: [http://uacomm.com](http://uacomm.com)
 
-- Native Python solvers accelerated with NumPy, SciPy, and Numba.
-- Bellhop 2D ray, eigenray, arrival, coherent, incoherent, and semi-coherent TL workflows.
-- Bellhop3D ray, arrival, terrain, and receiver-grid TL workflows.
-- Kraken/Field normal-mode and field synthesis workflows.
-- AT-compatible readers and writers for `.env`, `.flp`, `.mod`, `.shd`, `.ati`, `.bty`, `.ssp`, `.irc`, `.trc`, `.brc`, `.sbp`, `.ray`, `.arr`, and `.prt` data.
-- Optional execution of local AT binaries for parity validation.
-- Delay-and-sum, Doppler, and matched-filter postprocessing helpers.
-- YAML, Python, CLI, and agent-oriented workflow entry points.
+---
+
+## Why `acoustics-agent`?
+
+1. **14 Registered Underwater Acoustic & SAGA Models under One Contract**: Peer native Python solvers (`Bellhop`, `Bellhop3D`, `Kraken`, `OAST`, `ORCA`, `GAMA`, `RAMGeo`, `SNAP`, `SNAPRD`, `PROSIM`, plus specialized `OASR`, `POPP`, `TPEM` and external `Field3D`) unified behind `ForwardModel`, `PreparedForwardSession`, and SHA-256 `execution_receipt` provenance.
+2. **Cross-Platform Multi-Core FP64 `Bellhop3D`**: Native Numba `prange` fused ray-tracing & Gaussian beam accumulation runs in full FP64 across **macOS (Apple Silicon), Windows, and Linux** with zero GPU dependencies (`7.5×–9.3×` multi-core speedup on Apple M5 10-core, `3.773e-16` complex-field parity vs serial).
+3. **Physics-Aware, Anti-Hallucination Agent Engine (MCP + JSON CLI)**: 14 deterministic tools and 4 read-only resources (`acoustics-agent mcp serve` / `acoustics-agent tools call`) covering physics pre-flight checks, adaptive solver routing, field feature compression, closed-loop `run_auto_verify` (auto-refinement + orthogonal cross-model verification that guards against shared-kernel false checks), placement search, UQ sweeps, and declarative `acoustics-agent study` evidence bundles.
+4. **End-to-End Real Ocean Data to Inversion Sensitivity**: Built-in **Mackenzie (1981)** & **UNESCO (1983)** sound-speed equations, CSV/NetCDF CTD ingestion, GEBCO/ETOPO NetCDF bathymetry slicing (`build_scene_from_ocean_data`), and `ForwardOutput.JACOBIAN`/`SENSITIVITY` (`SensitivityForwardModel` & `compute_sensitivity`).
+
+---
 
 ## Installation
 
-Python 3.10 or newer is required.
+Requires Python 3.10+.
 
 ```bash
 python -m pip install -e .
 ```
 
-Install development dependencies with:
+Optional extras:
 
 ```bash
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev]"   # pytest, flake8, black, isort
+python -m pip install -e ".[mcp]"   # FastMCP server for `acoustics-agent mcp serve`
 ```
 
-AT is optional. For parity runs, point `AT_BIN_PATH` at a local Acoustics Toolbox binary directory:
+Optional Acoustics Toolbox parity runs:
 
 ```bash
-export AT_BIN_PATH=/path/to/AcousticsToolbox/bin
+export AT_BIN_PATH=/path/to/at/bin
 ```
 
-## Quick Start
+---
 
-Run the example scenario from the command line:
+## 30-Second Quick Start
 
-```bash
-acoustics-agent run configs/example.yaml --ray-output output/example.ray --no-plot
-```
-
-Or use the Python API:
+### 1. Python API (Forward + Sensitivity)
 
 ```python
-from pyacoustics.simulation import Simulation
+from pyacoustics.benchmarks.ocean import ocean_case
+from pyacoustics.forward import ForwardOutput, ForwardRequest
+from pyacoustics.models import create_forward_model
+from pyacoustics.sensitivity import SensitivityForwardModel
 
-simulation = Simulation("configs/example.yaml")
-rays = simulation.run(mode="native")
-tl = simulation.compute_coherent_tl(num_r=200, num_z=100)
+base = create_forward_model(
+    "kraken", depth_step_m=0.5, max_modes=1000,
+    radial_transform="hankel", phase_speed_limits=(1500.0, 20000.0),
+)
+model = SensitivityForwardModel(base, ["bottom_c_p_mps", "source_depth_m"])
+req = ForwardRequest(frozenset({
+    ForwardOutput.PRESSURE, ForwardOutput.TL,
+    ForwardOutput.JACOBIAN, ForwardOutput.SENSITIVITY,
+}))
+result = model.run(ocean_case("pekeris100"), req)
 ```
 
-The CLI creates parent directories for requested output files. Generated simulation and benchmark artifacts should remain outside version control.
-
-## Validation
-
-Fast local checks do not require AT:
+### 2. Structured Agent Tools & Declarative Studies (CLI)
 
 ```bash
-pytest tests/unit -q
+acoustics-agent --version
+acoustics-agent tools list --json
+acoustics-agent tools call run_auto_verify --args '{"scene": {"benchmark": "pekeris100"}, "primary_model": "kraken"}'
+acoustics-agent study study.yaml --output-dir scratch/study_out --json
 ```
 
-When AT is available, run the main parity matrix:
+### 3. Standard MCP Server (for Antigravity / Claude Code / Codex)
 
 ```bash
-acoustics-at-benchmark --suite all --at-bin-path "$AT_BIN_PATH" --strict-at
+acoustics-agent mcp serve
 ```
 
-The most recent maintained baseline covers 101 Bellhop rows, 22 Kraken/Field rows, 21 Bellhop3D rows, 3 Field3D runtime rows, 11 postprocessing rows, and 1192 AT file-format rows. These numbers are reference evidence, not a substitute for rerunning the gate on a release candidate. See [docs/validation.md](docs/validation.md) for commands and scope.
+See [skills/SKILL.md](skills/SKILL.md) for the host-agent workflow guide.
 
-## Repository Layout
+---
 
-- `pyacoustics/`: simulation engine, solvers, AT I/O, benchmarks, and postprocessing.
-- `configs/`: small reusable YAML scenarios.
-- `skills/`: agent-friendly environment, execution, and plotting helpers.
-- `tests/`: unit tests, integration tests, and required numerical fixtures.
-- `docs/`: user, architecture, validation, and release documentation.
-- `tools/`: repository maintenance utilities.
+## Highlights & Verified Benchmarks
 
-Generated `reports/`, `scratch/`, build outputs, solver outputs, and test screenshots are intentionally ignored.
+### Cross-Model Accuracy (`pekeris100` 588 cells & `munk50` 597 cells)
+- Full-wave models (`oast`, `ramgeo`, wide-band `kraken[native]` & `kraken[at]`) agree within **`0.003–0.010 dB`** median TL (P95 `0.024–0.081 dB`).
+- `gama[native]` matches `bellhop[native]` within `0.014 dB` MAE on `pekeris100` (`0.03 s`) and `0.036 dB` median on 80-layer `munk50` (`2.97 s`).
+- See [docs/benchmarks/forward_tl_comparison_2026_12_06/report.md](docs/benchmarks/forward_tl_comparison_2026_12_06/report.md) for full curves and tables.
+
+### Cross-Platform Multi-Core FP64 `Bellhop3D` (Apple M5, 10 cores)
+
+| Benchmark | `1.2.0.dev0` | Serial (workspace reuse) | 10-Core Fused Parallel | Complex L2 vs Serial |
+| :--- | ---: | ---: | ---: | :---: |
+| `pekeris100` (`1001×41 = 41,041` rays) | `29.06 s` | `17.470 s` | **`2.328 s`** (`12.5×`) | `3.773e-16` |
+| `munk50` (`501×21 = 10,521` rays) | `~92 s` | `67.933 s` | **`7.303 s`** (`~12.6×`) | `< 1e-13` |
+
+---
 
 ## Citation
 
-**Research citation requirement:** publications, technical reports, benchmarks, datasets, and other research outputs that materially use `acoustics-agent` or results produced by it should cite this software repository. Use GitHub's **Cite this repository** action or the metadata in [CITATION.cff](CITATION.cff).
+If you use `acoustics-agent` in your research, engineering reports, or publications, please cite it as:
 
-Redistributed source or binary copies must also retain the copyright and MIT license notice as described in [LICENSE](LICENSE). The research citation policy documents the project's attribution expectation and does not modify the MIT license terms.
+> Wei Feng (2026). *acoustics-agent: Python-native underwater acoustic simulation & AI agent engine*. [http://uacomm.com](http://uacomm.com) (Source: [https://github.com/weifengsd/acoustics-agent](https://github.com/weifengsd/acoustics-agent))
 
-## Contributing
+```bibtex
+@software{feng2026acoustics_agent,
+  author  = {Feng, Wei},
+  title   = {acoustics-agent: Python-native underwater acoustic simulation and AI agent engine},
+  year    = {2026},
+  version = {2.2.0},
+  url     = {http://uacomm.com},
+  note    = {Source code: https://github.com/weifengsd/acoustics-agent}
+}
+```
 
-Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Use GitHub issues for reproducible bugs and feature proposals. Security concerns should follow [SECURITY.md](SECURITY.md).
+---
 
-## License
+## Transparent Scope & License
 
-The Python implementation is licensed under the [MIT License](LICENSE). Acoustics Toolbox is an optional external dependency and is not bundled. A small set of compatibility fixtures derived from AT is covered separately; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Open numerical items (such as `RAMGeo` 1000 Hz deep-ocean depth-axis convergence, `Bellhop3D` upstream AT-2026 grain-size/province strict thresholds, and shared-kernel status of `ORCA`/`PROSIM`) are tracked openly in [docs/whitepaper/whitepaper_zh.md](docs/whitepaper/whitepaper_zh.md) and [docs/development/current_status.md](docs/development/current_status.md).
+
+This project is distributed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). *(Note: prior `v1.1.0` releases used MIT; starting with SAGA consolidation in `1.2.x`/`2.x`, the repository license is unified under `GPL-3.0-or-later`.)*

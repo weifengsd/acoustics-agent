@@ -107,7 +107,7 @@ def find_arrivals_at_receiver(
             continue
 
         local_lambda = ray_c[i] / freq
-        sigma_floor = min(0.2 * freq * ray_tau[i + 1], np.pi * local_lambda)
+        sigma_floor = min(0.2 * freq * ray_tau[i + 1].real, np.pi * local_lambda)
         sigma_seg = max(abs(q_start), abs(q_end)) / q0 / abs(rayt_r)
         if beam_shape == 1:
             sigma_seg = max(sigma_seg, sigma_floor)
@@ -134,7 +134,7 @@ def find_arrivals_at_receiver(
         q_int = q_start + s * (q_end - q_start)
         sigma = abs(q_int / q0)
         if beam_shape == 1:
-            sigma1 = max(sigma, sigma_floor)
+            sigma1 = max(sigma, min(0.2 * freq * ray_tau[i + 1].real / local_lambda, np.pi * local_lambda))
             in_beam = n_dist < beam_window * sigma1 and sigma1 > 0.0
         else:
             sigma1 = sigma
@@ -286,7 +286,7 @@ def compute_arrival_grid(
                         BellhopArrival(
                             amplitude=float(abs(ray.amplitude)),
                             phase_rad=float(ray.phase_rad),
-                            delay=complex(ray.delay, 0.0),
+                            delay=complex(ray.delay),
                             src_decl_angle=float(ray.launch_angle),
                             rcvr_decl_angle=float(ray.receiver_angle),
                             num_top_bounces=int(ray.num_top_bounces),
@@ -348,7 +348,7 @@ def compute_arrival_grid(
                             BellhopArrival(
                                 amplitude=float(amp),
                                 phase_rad=float(phase),
-                                delay=complex(tau, 0.0),
+                                delay=complex(tau),
                                 src_decl_angle=float(np.degrees(alphas[i])),
                                 rcvr_decl_angle=float(rcvr_angle),
                                 num_top_bounces=int(top_bnc),

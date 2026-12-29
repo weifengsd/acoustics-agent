@@ -106,6 +106,7 @@ def test_reduce_step_fraction_hits_grid_segment():
         1.0, 0.0, 0.0,
         10.0,
         grid, grid,
+        np.zeros(0), np.zeros(0),
         grid, grid, z_grid,
         False,
     )
@@ -121,6 +122,7 @@ def test_reduce_step_fraction_hits_bty_diagonal():
         0.0, 1.0, 0.0,
         10.0,
         grid, grid,
+        np.zeros(0), np.zeros(0),
         grid, grid, z_grid,
         False,
     )

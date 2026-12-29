@@ -2,6 +2,7 @@ import numpy as np
 
 from pyacoustics.schema import (
     Bellhop3DConfig,
+    Bathymetry3DModel,
     BoundaryCondition,
     EnvironmentModel,
     GeometryModel,
@@ -14,6 +15,10 @@ from pyacoustics.schema import (
 from pyacoustics.solvers.bellhop3d.core import PyBellhop3D
 from pyacoustics.solvers.bellhop3d.boundary import (
     apply_reflection_curvature_correction,
+    boundary_crossing_fraction_3d,
+    check_boundary_3d,
+    get_bathymetry_3d_curvature,
+    get_bathymetry_3d_reflection_normal,
     get_bathymetry_3d_z,
     get_reflection_coef,
     reduce_step_fraction_3d,
@@ -52,6 +57,22 @@ def _minimal_bellhop3d_config(bottom_type: str) -> SimulationConfig:
             step_size=1.0,
         ),
     )
+
+
+def test_grain_reflection_uses_local_sound_speed_in_at_2026_loss():
+    from pyacoustics.solvers.attenuation import grain_size_to_geoacoustic
+    from pyacoustics.solvers.bellhop3d.boundary import get_reflection_coef_at_complex
+    ratio, density, loss = grain_size_to_geoacoustic(3.)
+    c = 1600.
+    angle = np.radians(40.)
+    xi, zeta = np.cos(angle)/c, np.sin(angle)/c
+    empty = np.zeros(0)
+    actual = reflect_ray_3d(xi, 0., zeta, -1, 0., 0., density, 0., 0., 0., 0., c,
+                            empty, empty, empty, empty, empty, empty,
+                            bot_grain_speed_ratio=ratio, bot_grain_loss_parameter=loss)[-1]
+    cp = ratio*c*complex(1., loss*c/1500.)
+    expected = get_reflection_coef_at_complex(zeta, xi, 1., c, density, cp, 0j)
+    np.testing.assert_allclose(actual, expected, atol=1e-14)
 
 
 def test_pybellhop3d_bottom_type_overrides_default_halfspace(monkeypatch):
@@ -162,6 +183,143 @@ def test_bellhop3d_bathymetry_geoacoustics_controls_bottom_reflection():
     assert not np.isclose(abs(no_geo_amp[no_geo_first_bottom]), abs(geo_amp[geo_first_bottom]))
 
 
+def test_bellhop3d_bathymetry_geoacoustics_converts_meter_attenuation_units():
+    def make_config(unit: str, attenuation_p: float, attenuation_s: float) -> SimulationConfig:
+        return SimulationConfig(
+            project="3d bty geo attenuation units",
+            frequency=100.0,
+            environment=EnvironmentModel(
+                ssp=SSPModel(
+                    type="c-linear",
+                    data=[SSPLayer(depth=0.0, c=1500.0), SSPLayer(depth=100.0, c=1500.0)],
+                ),
+                attenuation_units=unit,
+                surface=BoundaryCondition(type="vacuum", depth=0.0),
+                bottom=BoundaryCondition(
+                    type="acousto-elastic",
+                    depth=100.0,
+                    bathymetry=[(0.0, 100.0), (1000.0, 100.0)],
+                    bathymetry_geoacoustics=[
+                        (2500.0, 900.0, 3.0, attenuation_p, attenuation_s),
+                        (2500.0, 900.0, 3.0, attenuation_p, attenuation_s),
+                    ],
+                ),
+            ),
+            geometry=GeometryModel(
+                source=SourceModel(depths=[50.0]),
+                receivers=ReceiverModel(ranges=[120.0], depths=[50.0]),
+            ),
+            solver=Bellhop3DConfig(
+                elevation_angles=(45.0, 45.0),
+                azimuth_angles=(0.0, 0.0),
+                num_elevation_beams=1,
+                num_azimuth_beams=1,
+                step_size=5.0,
+            ),
+        )
+
+    # At 100 Hz, 0.002 dB/m is 0.05/0.018 dB/wavelength for cp/cs.
+    meter_ray = PyBellhop3D(make_config("M", 0.002, 0.002)).run_ray_tracing(include_phi=True)[0]
+    wavelength_ray = PyBellhop3D(make_config("W", 0.05, 0.018)).run_ray_tracing(include_phi=True)[0]
+    loss_ray = PyBellhop3D(make_config("L", 0.01, 0.01)).run_ray_tracing(include_phi=True)[0]
+    loss_as_wavelength_ray = PyBellhop3D(
+        make_config("W", 8.6858896 * 2.0 * np.pi * 0.01, 8.6858896 * 2.0 * np.pi * 0.01)
+    ).run_ray_tracing(include_phi=True)[0]
+
+    np.testing.assert_allclose(meter_ray[7], wavelength_ray[7], rtol=0.0, atol=1.0e-12)
+    np.testing.assert_allclose(loss_ray[7], loss_as_wavelength_ray[7], rtol=0.0, atol=1.0e-12)
+
+
+def test_bellhop3d_long_format_provinces_select_the_active_bottom_cell():
+    def make_config(source_x: float) -> SimulationConfig:
+        return SimulationConfig(
+            project="3d province selection",
+            frequency=100.0,
+            environment=EnvironmentModel(
+                ssp=SSPModel(
+                    type="c-linear",
+                    data=[SSPLayer(depth=0.0, c=1500.0), SSPLayer(depth=100.0, c=1500.0)],
+                ),
+                surface=BoundaryCondition(type="vacuum", depth=0.0),
+                bottom=BoundaryCondition(
+                    type="acousto-elastic",
+                    depth=100.0,
+                    bathymetry_3d=Bathymetry3DModel(
+                        x=[0.0, 500.0, 1000.0],
+                        y=[-100.0, 100.0],
+                        z=[[100.0, 100.0, 100.0], [100.0, 100.0, 100.0]],
+                        province_indices=[[1, 2, 2], [1, 2, 2]],
+                        province_properties=[
+                            (1600.0, 0.0, 1.2, 0.0, 0.0),
+                            (2500.0, 900.0, 3.0, 0.5, 0.2),
+                        ],
+                    ),
+                ),
+            ),
+            geometry=GeometryModel(
+                source=SourceModel(depths=[50.0], x=[source_x], y=[0.0]),
+                receivers=ReceiverModel(ranges=[120.0], depths=[50.0]),
+            ),
+            solver=Bellhop3DConfig(
+                elevation_angles=(45.0, 45.0),
+                azimuth_angles=(0.0, 0.0),
+                num_elevation_beams=1,
+                num_azimuth_beams=1,
+                step_size=5.0,
+            ),
+        )
+
+    left_ray = PyBellhop3D(make_config(100.0)).run_ray_tracing(include_phi=True)[0]
+    right_ray = PyBellhop3D(make_config(600.0)).run_ray_tracing(include_phi=True)[0]
+    left_bounce = np.flatnonzero(np.abs(left_ray[7] - 1.0) > 1.0e-10)[0]
+    right_bounce = np.flatnonzero(np.abs(right_ray[7] - 1.0) > 1.0e-10)[0]
+
+    assert not np.isclose(abs(left_ray[7][left_bounce]), abs(right_ray[7][right_bounce]))
+
+
+def test_bellhop3d_long_format_provinces_convert_meter_attenuation_units():
+    def make_config(unit: str, alpha_p: float, alpha_s: float) -> SimulationConfig:
+        return SimulationConfig(
+            project="3d province attenuation units",
+            frequency=100.0,
+            environment=EnvironmentModel(
+                ssp=SSPModel(
+                    type="c-linear",
+                    data=[SSPLayer(depth=0.0, c=1500.0), SSPLayer(depth=100.0, c=1500.0)],
+                ),
+                attenuation_units=unit,
+                surface=BoundaryCondition(type="vacuum", depth=0.0),
+                bottom=BoundaryCondition(
+                    type="acousto-elastic",
+                    depth=100.0,
+                    bathymetry_3d=Bathymetry3DModel(
+                        x=[0.0, 1000.0],
+                        y=[-100.0, 100.0],
+                        z=[[100.0, 100.0], [100.0, 100.0]],
+                        province_indices=[[1, 1], [1, 1]],
+                        province_properties=[(2500.0, 900.0, 3.0, alpha_p, alpha_s)],
+                    ),
+                ),
+            ),
+            geometry=GeometryModel(
+                source=SourceModel(depths=[50.0], x=[100.0], y=[0.0]),
+                receivers=ReceiverModel(ranges=[120.0], depths=[50.0]),
+            ),
+            solver=Bellhop3DConfig(
+                elevation_angles=(45.0, 45.0),
+                azimuth_angles=(0.0, 0.0),
+                num_elevation_beams=1,
+                num_azimuth_beams=1,
+                step_size=5.0,
+            ),
+        )
+
+    meter_ray = PyBellhop3D(make_config("M", 0.002, 0.002)).run_ray_tracing(include_phi=True)[0]
+    wavelength_ray = PyBellhop3D(make_config("W", 0.05, 0.018)).run_ray_tracing(include_phi=True)[0]
+
+    np.testing.assert_allclose(meter_ray[7], wavelength_ray[7], rtol=0.0, atol=1.0e-12)
+
+
 def test_bellhop3d_bathymetry_uses_at_triangular_facets():
     bty_x = np.array([0.0, 1.0], dtype=np.float64)
     bty_y = np.array([0.0, 1.0], dtype=np.float64)
@@ -184,6 +342,51 @@ def test_bellhop3d_bathymetry_uses_at_triangular_facets():
     assert np.isclose(dz_dy_tri2, 100.0)
 
 
+def test_bellhop3d_surface_altimetry_uses_local_facet_and_crossing():
+    ati_x = np.array([0.0, 100.0], dtype=np.float64)
+    ati_y = np.array([-50.0, 50.0], dtype=np.float64)
+    ati_z = np.array([[0.0, 10.0], [0.0, 10.0]], dtype=np.float64)
+    empty = np.zeros(0, dtype=np.float64)
+
+    hit, _, dz_dx, dz_dy = check_boundary_3d(
+        0.0, 0.0, 5.0,
+        100.0, 0.0, -5.0,
+        0.0, ati_x, ati_y, ati_z, empty, empty, np.zeros((0, 0)), 200.0,
+    )
+    fraction = boundary_crossing_fraction_3d(
+        0.0, 0.0, 5.0,
+        100.0, 0.0, -5.0,
+        hit, 0.0, ati_x, ati_y, ati_z, empty, empty, np.zeros((0, 0)), 200.0,
+    )
+
+    assert hit == 1
+    assert np.isclose(dz_dx, 0.1)
+    assert np.isclose(dz_dy, 0.0)
+    assert np.isclose(fraction, 0.25, atol=1.0e-6)
+
+
+def test_pybellhop3d_traces_and_reflects_from_surface_altimetry_grid():
+    config = _minimal_bellhop3d_config("rigid")
+    config.environment.surface.altimetry_3d = Bathymetry3DModel(
+        x=[-50.0, 200.0], y=[-100.0, 100.0], z=[[-5.0, 20.0], [-5.0, 20.0]],
+    )
+    config.geometry.source.depths = [50.0]
+    config.solver.elevation_angles = (-45.0, -45.0)
+    config.solver.azimuth_angles = (0.0, 0.0)
+    config.solver.num_elevation_beams = 1
+    config.solver.num_azimuth_beams = 1
+    config.solver.step_size = 2.0
+    config.solver.box_x = 300.0
+    config.solver.box_y = 150.0
+    config.solver.box_z = 200.0
+
+    ray = PyBellhop3D(config).run_ray_tracing(include_phi=True)[0]
+
+    assert np.max(ray[13]) >= 1
+    first_top = np.flatnonzero(ray[13] > 0)[0]
+    assert np.isclose(ray[2][first_top], ray[0][first_top] * 0.1, atol=0.05)
+
+
 def test_bellhop3d_reduce_step_stops_on_bathymetry_diagonal():
     bty_x = np.array([0.0, 1.0], dtype=np.float64)
     bty_y = np.array([0.0, 1.0], dtype=np.float64)
@@ -199,6 +402,8 @@ def test_bellhop3d_reduce_step_stops_on_bathymetry_diagonal():
         1.0,
         bty_x,
         bty_y,
+        empty,
+        empty,
         empty,
         empty,
         empty,
@@ -254,6 +459,9 @@ def test_bellhop3d_reflection_curvature_rotates_dynamic_ray_on_sloped_facet():
         -1,
         0.2,
         -0.1,
+        0.0,
+        0.0,
+        0.0,
         1500.0,
         0.0,
         0.0,
@@ -307,6 +515,9 @@ def test_bellhop3d_reflection_curvature_applies_sound_speed_gradient_jump():
         -1,
         0.2,
         -0.1,
+        0.0,
+        0.0,
+        0.0,
         1500.0,
     )
 
@@ -315,6 +526,52 @@ def test_bellhop3d_reflection_curvature_applies_sound_speed_gradient_jump():
 
     assert np.all(np.isfinite(np.asarray(with_gradient, dtype=np.complex128)))
     assert not np.allclose(np.asarray(with_gradient), np.asarray(without_gradient), atol=1.0e-12, rtol=0.0)
+
+
+def test_bellhop3d_curvilinear_grid_uses_at_node_normal_derivatives():
+    grid_x = np.array([-1.0, 0.0, 1.0])
+    grid_y = np.array([-1.0, 0.0, 1.0])
+    grid_z = np.array(
+        [[x * x + 2.0 * x * y + 3.0 * y * y for x in grid_x] for y in grid_y],
+        dtype=np.float64,
+    )
+
+    curvature = get_bathymetry_3d_curvature(0.2, 0.2, grid_x, grid_y, grid_z, True)
+    regular = get_bathymetry_3d_curvature(0.2, 0.2, grid_x, grid_y, grid_z, False)
+    np.testing.assert_allclose(curvature, (1.0, 2.0, 3.0), rtol=0.0, atol=1.0e-12)
+    np.testing.assert_allclose(regular, (0.0, 0.0, 0.0), rtol=0.0, atol=0.0)
+
+    _, facet_dx, facet_dy = get_bathymetry_3d_z(0.2, 0.2, grid_x, grid_y, grid_z)
+    normal = get_bathymetry_3d_reflection_normal(
+        0.2, 0.2, grid_x, grid_y, grid_z, facet_dx, facet_dy, True
+    )
+    planar_normal = get_bathymetry_3d_reflection_normal(
+        0.2, 0.2, grid_x, grid_y, grid_z, facet_dx, facet_dy, False
+    )
+    assert not np.allclose(normal, planar_normal)
+
+
+def test_bellhop3d_curvature_matrix_changes_reflection_drt():
+    empty = np.zeros(0, dtype=np.float64)
+    xi = 0.20 / 1500.0
+    eta = 0.10 / 1500.0
+    zeta = 0.97 / 1500.0
+    xi_out, eta_out, zeta_out, _ = reflect_ray_3d(
+        xi, eta, zeta, -1, 0.0, 0.0,
+        1.0, -1.0, 0.0, 0.0, 0.0, 1500.0,
+        empty, empty, empty, empty, empty, empty,
+    )
+    args = (
+        1.0 / 1500.0 + 0.0j, 0.1 / 1500.0 + 0.0j,
+        0.05 / 1500.0 + 0.0j, 1.2 / 1500.0 + 0.0j,
+        2.0 + 0.0j, 0.3 + 0.0j, -0.2 + 0.0j, 1.5 + 0.0j,
+        xi, eta, zeta, xi_out, eta_out, zeta_out, -1, 0.0, 0.0,
+    )
+    planar = apply_reflection_curvature_correction(*args, 0.0, 0.0, 0.0, 1500.0, 0.0, 0.0, 0.0)
+    curved = apply_reflection_curvature_correction(*args, 0.01, -0.003, 0.02, 1500.0, 0.0, 0.0, 0.0)
+
+    assert np.all(np.isfinite(np.asarray(curved, dtype=np.complex128)))
+    assert not np.allclose(curved, planar, atol=1.0e-12, rtol=0.0)
 
 
 def test_bellhop3d_bottom_reflection_table_overrides_halfspace():

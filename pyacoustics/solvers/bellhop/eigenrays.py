@@ -19,7 +19,7 @@ class BellhopEigenray:
 
     launch_angle: float
     receiver_angle: float
-    delay: float
+    delay: float | complex
     amplitude: complex
     phase_rad: float
     num_top_bounces: int
@@ -32,7 +32,7 @@ class BellhopEigenray:
         return {
             "launch_angle": self.launch_angle,
             "arrival_angle": self.receiver_angle,
-            "tau": self.delay,
+            "tau": float(np.real(self.delay)),
             "amplitude": self.amplitude,
             "phase_rad": self.phase_rad,
             "num_top_bounces": self.num_top_bounces,
@@ -93,6 +93,9 @@ def _trace_angle(solver, angle_deg: float, source_depth: float | None = None):
         c_coeffs=c_coeffs,
         ssp_r_arr=solver.ssp_r_arr,
         max_steps=max_pts - 1,
+        water_z=solver.water_z if solver.has_water_loss else None,
+        water_c=solver.water_c if solver.has_water_loss else None,
+        water_coefficients=solver.water_coefficients if solver.has_water_loss else None,
     )
 
 
@@ -102,6 +105,9 @@ def _interpolate_receiver_crossing(
     receiver_depth: float,
     launch_angle_deg: float,
 ):
+    # ``trace_beam_ray`` appends tangent arrays after the historical
+    # ray/dynamic-state fields.  Eigenray interpolation only consumes the
+    # stable leading record, so keep this boundary tolerant of those extras.
     (
         r_path,
         z_path,
@@ -115,7 +121,7 @@ def _interpolate_receiver_crossing(
         bot_bnc_path,
         n_pts,
         _,
-    ) = trace_result
+    ) = trace_result[:12]
 
     if n_pts < 2:
         return None
@@ -141,7 +147,8 @@ def _interpolate_receiver_crossing(
             continue
 
         z = float(z_path[i] + frac * (z_path[i + 1] - z_path[i]))
-        tau = float(tau_path[i] + frac * (tau_path[i + 1] - tau_path[i]))
+        tau = tau_path[i] + frac * (tau_path[i + 1] - tau_path[i])
+        tau = complex(tau) if tau.imag != 0 else float(tau.real)
         amp_reflection = abs(amp_path[i + 1])
         c_int = float(c_path[i] + frac * (c_path[i + 1] - c_path[i]))
         q_int = float(q_path[i] + frac * (q_path[i + 1] - q_path[i]))
@@ -194,7 +201,7 @@ def _make_eigenray(angle_deg: float, crossing) -> BellhopEigenray:
     return BellhopEigenray(
         launch_angle=float(angle_deg),
         receiver_angle=float(crossing["receiver_angle"]),
-        delay=float(crossing["tau"]),
+        delay=crossing["tau"],
         amplitude=complex(crossing["amp"]),
         phase_rad=float(crossing["phase_rad"]),
         num_top_bounces=int(crossing["top_bnc"]),
@@ -290,7 +297,7 @@ def compute_eigenrays(
             if existing_key != key:
                 continue
             same_angle = abs(float(angle) - existing_angle) <= duplicate_angle_tol_deg
-            same_delay = abs(float(crossing["tau"]) - float(existing_crossing["tau"])) <= duplicate_delay_tol_s
+            same_delay = abs(crossing["tau"] - existing_crossing["tau"]) <= duplicate_delay_tol_s
             if not (same_angle or same_delay):
                 continue
             if abs(existing_crossing["miss"]) <= abs(crossing["miss"]):
@@ -394,7 +401,7 @@ def compute_eigenrays(
         _make_eigenray(angle, crossing)
         for _, angle, crossing in eigenray_candidates
     ]
-    eigenrays.sort(key=lambda ray: (ray.delay, ray.num_top_bounces, ray.num_bottom_bounces, ray.launch_angle))
+    eigenrays.sort(key=lambda ray: (np.real(ray.delay), ray.num_top_bounces, ray.num_bottom_bounces, ray.launch_angle))
     return eigenrays
 
 

@@ -23,11 +23,13 @@ def from_dict(cls: Type[T], data: Any) -> T:
 
     type_hints = get_type_hints(cls)
     kwargs = {}
+
+    unknown_fields = sorted(set(data) - set(type_hints))
+    if unknown_fields:
+        names = ", ".join(unknown_fields)
+        raise ValueError(f"Unknown field(s) for {cls.__name__}: {names}")
     
     for field_name, field_value in data.items():
-        if field_name not in type_hints:
-            continue
-            
         field_type = type_hints[field_name]
         origin = get_origin(field_type)
         args = get_args(field_type)

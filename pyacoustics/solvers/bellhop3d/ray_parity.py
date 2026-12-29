@@ -325,7 +325,11 @@ def run_bellhop3d_ray_benchmark_matrix(
             run_type=case.run_type,
             max_range_m=case.max_range_m,
         )
-        rows.append(bellhop3d_ray_benchmark_row(case.name, metrics, run_type=case.run_type))
+        row = bellhop3d_ray_benchmark_row(case.name, metrics, run_type=case.run_type)
+        row["benchmark_threshold_source"] = "case" if case.thresholds is not None else (
+            "suite" if thresholds is not None else "none"
+        )
+        rows.append(row)
 
     if thresholds is None and all(case.thresholds is None for case in cases):
         matrix_rows = tuple(rows)

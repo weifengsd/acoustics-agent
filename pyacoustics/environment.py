@@ -1,7 +1,53 @@
 import numpy as np
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import CubicSpline, CubicHermiteSpline
 from numba import njit
 from pyacoustics.schema import SSPModel
+
+
+def at_pchip_coefficients(depths, values):
+    """AT's monotone cubic: project clamped-spline derivatives into slope bounds.
+
+    AT limits the real and imaginary parts separately and converts the inputs
+    to each limiter to default Fortran REAL precision. Coefficients use SciPy's
+    descending-power convention, as do the existing spline evaluators.
+    """
+    x = np.asarray(depths, dtype=np.float64)
+    y = np.asarray(values)
+    if x.ndim != 1 or y.shape != x.shape or len(x) < 2 or not np.isfinite(x).all() or not np.isfinite(y).all() or np.any(np.diff(x) <= 0):
+        raise ValueError("AT PCHIP requires finite paired samples with strictly increasing depths")
+    if len(x) == 2:
+        slope = (y[1] - y[0]) / (x[1] - x[0])
+        return CubicHermiteSpline(x, y, np.asarray([slope, slope])).c
+
+    def component_coefficients(v):
+        spacing = np.diff(x)
+        slopes = np.diff(v) / spacing
+        left = ((2*spacing[0]+spacing[1])*slopes[0]-spacing[0]*slopes[1])/(spacing[0]+spacing[1])
+        right = ((2*spacing[-1]+spacing[-2])*slopes[-1]-spacing[-1]*slopes[-2])/(spacing[-1]+spacing[-2])
+        def endpoint(first, second, derivative):
+            first, second, derivative = (float(np.float32(a)) for a in (first, second, derivative))
+            if first * derivative <= 0:
+                return 0.
+            if first * second <= 0 and abs(derivative) > abs(3*first):
+                return 3*first
+            return derivative
+        left = endpoint(slopes[0], slopes[1], left)
+        right = endpoint(slopes[-1], slopes[-2], right)
+        spline = CubicSpline(x, v, bc_type=((1, left), (1, right)))
+        derivatives = spline(x, 1)
+        derivatives[0], derivatives[-1] = left, right
+        for i in range(1, len(x)-1):
+            a, b, derivative = (float(np.float32(t)) for t in (slopes[i-1], slopes[i], derivatives[i]))
+            if a*b <= 0:
+                derivatives[i] = 0.
+            elif a > 0:
+                derivatives[i] = np.clip(derivative, 0., 3*min(a, b))
+            else:
+                derivatives[i] = np.clip(derivative, 3*max(a, b), 0.)
+        return CubicHermiteSpline(x, v, derivatives).c
+
+    real = component_coefficients(y.real)
+    return real + 1j*component_coefficients(y.imag) if np.iscomplexobj(y) else real
 
 # ==========================================
 # Numba JIT Core Functions (Fast Path)
@@ -38,27 +84,12 @@ def evaluate_linear_ssp(z_q: float, z_arr: np.ndarray, c_arr: np.ndarray) -> tup
 @njit(fastmath=True)
 def evaluate_spline_ssp(z_q: float, z_arr: np.ndarray, c_coeffs: np.ndarray) -> tuple[float, float, float]:
     """
-    Evaluates sound speed and gradient using cubic spline coefficients.
+    Evaluates sound speed and gradient using AT terminal-cubic extrapolation.
     c_coeffs is expected to be shape (4, N-1) from scipy CubicSpline.
     Returns: (c, dc_dz, d2c_dz2)
     """
-    # Handle out of bounds by linear extrapolation from ends
-    if z_q <= z_arr[0]:
-        dx = z_q - z_arr[0]
-        c = c_coeffs[3, 0] + c_coeffs[2, 0] * dx # a + b*dx
-        dc_dz = c_coeffs[2, 0]
-        return c, dc_dz, 0.0
-    if z_q >= z_arr[-1]:
-        idx = len(z_arr) - 2
-        dx = z_q - z_arr[idx]
-        # Linear extrapolation for spline consistency at boundaries
-        c_end = c_coeffs[3, idx] + c_coeffs[2, idx] * (z_arr[-1] - z_arr[idx]) + c_coeffs[1, idx] * (z_arr[-1] - z_arr[idx])**2 + c_coeffs[0, idx] * (z_arr[-1] - z_arr[idx])**3
-        dc_dz_end = c_coeffs[2, idx] + 2 * c_coeffs[1, idx] * (z_arr[-1] - z_arr[idx]) + 3 * c_coeffs[0, idx] * (z_arr[-1] - z_arr[idx])**2
-        c = c_end + dc_dz_end * (z_q - z_arr[-1])
-        return c, dc_dz_end, 0.0
-
-    # Binary search
-    idx = np.searchsorted(z_arr, z_q) - 1
+    # AT retains the terminal cubic for SSP extrapolation and endpoint Hessians.
+    idx = max(0, min(np.searchsorted(z_arr, z_q) - 1, len(z_arr) - 2))
     dx = z_q - z_arr[idx]
     
     # Cubic polynomial evaluation
@@ -112,9 +143,26 @@ def evaluate_n2linear_ssp(z_q: float, z_arr: np.ndarray, c_arr: np.ndarray) -> t
     
     return c, dc_dz, d2c_dz2
 
+
+@njit(fastmath=True)
+def evaluate_analytic_munk_ssp(z_q: float) -> tuple[float, float, float]:
+    """Evaluate Bellhop's built-in analytic Munk SSP and its z derivatives."""
+
+    c0 = 1500.0
+    epsilon = 0.00737
+    depth_scale = 1300.0
+    x = 2.0 * (z_q - depth_scale) / depth_scale
+    dx_dz = 2.0 / depth_scale
+    exp_neg_x = np.exp(-x)
+    c = c0 * (1.0 + epsilon * (x - 1.0 + exp_neg_x))
+    dc_dz = c0 * epsilon * (1.0 - exp_neg_x) * dx_dz
+    d2c_dz2 = c0 * epsilon * exp_neg_x * dx_dz * dx_dz
+    return c, dc_dz, d2c_dz2
+
 @njit(fastmath=True)
 def evaluate_quad2d_ssp(
-    r_q: float, z_q: float, r_arr: np.ndarray, z_arr: np.ndarray, c_matrix: np.ndarray
+    r_q: float, z_q: float, r_arr: np.ndarray, z_arr: np.ndarray, c_matrix: np.ndarray,
+    range_cell: int = -1, depth_cell: int = -1,
 ) -> tuple[float, float, float, float]:
     """
     Evaluate a Bellhop Q/range-dependent SSP with bilinear interpolation.
@@ -124,8 +172,8 @@ def evaluate_quad2d_ssp(
     nr = len(r_arr)
     nz = len(z_arr)
 
-    ir = np.searchsorted(r_arr, r_q) - 1
-    iz = np.searchsorted(z_arr, z_q) - 1
+    ir = np.searchsorted(r_arr, r_q) - 1 if range_cell < 0 else range_cell
+    iz = np.searchsorted(z_arr, z_q) - 1 if depth_cell < 0 else depth_cell
     if ir < 0:
         ir = 0
     elif ir > nr - 2:
@@ -260,7 +308,7 @@ class SSPInterpolator:
         self.c_arr = np.array([layer.c for layer in ssp_model.data], dtype=np.float64)
         self.density_arr = np.array([layer.density for layer in ssp_model.data], dtype=np.float64)
         self.attenuation_arr = np.array([layer.attenuation for layer in ssp_model.data], dtype=np.float64)
-        self.r_arr = np.array(ssp_model.ranges or [], dtype=np.float64)
+        self.r_arr = np.array([] if ssp_model.ranges is None else ssp_model.ranges, dtype=np.float64)
         self.c_matrix = (
             None if ssp_model.c_matrix is None else np.asarray(ssp_model.c_matrix, dtype=np.float64)
         )
@@ -271,10 +319,13 @@ class SSPInterpolator:
         
         # Precompute spline coefficients if necessary
         self.c_coeffs = None
-        if self.type == "spline":
-            # bc_type='natural' is a common default for acoustic profiles if no derivatives are given
-            cs = CubicSpline(self.z_arr, self.c_arr, bc_type='natural')
-            self.c_coeffs = cs.c  # Shape: (4, N-1)
+        if self.type in {"spline", "pchip"}:
+            cs = (
+                CubicSpline(self.z_arr, self.c_arr, bc_type="not-a-knot")
+                if self.type == "spline"
+                else None
+            )
+            self.c_coeffs = cs.c if cs is not None else at_pchip_coefficients(self.z_arr, self.c_arr)
 
     def evaluate(self, z: float) -> tuple[float, float, float]:
         """
@@ -284,10 +335,12 @@ class SSPInterpolator:
         """
         if self.type == "c-linear":
             return evaluate_linear_ssp(z, self.z_arr, self.c_arr)
-        elif self.type == "spline":
+        elif self.type in {"spline", "pchip"}:
             return evaluate_spline_ssp(z, self.z_arr, self.c_coeffs)
         elif self.type == "n2-linear":
             return evaluate_n2linear_ssp(z, self.z_arr, self.c_arr)
+        elif self.type == "analytic":
+            return evaluate_analytic_munk_ssp(z)
         elif self.type == "quad-2d":
             c, _, dc_dz, d2c_dz2 = self.evaluate_range_depth(0.0, z)
             return c, dc_dz, d2c_dz2

@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "acoustics-agent"
-version = "0.1.0"
+version = "2.2.0"
 description = "Python-native underwater acoustic simulation framework with Acoustics Toolbox parity benchmarks"
 readme = "README.md"
-license = "MIT"
+license = "GPL-3.0-or-later"
 requires-python = ">=3.10"
 authors = [
     { name = "acoustics-agent contributors" },
@@ -26,12 +26,14 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Physics",
 ]
 dependencies = [
     "numpy>=1.24.0",
     "scipy>=1.10.0",
     "numba>=0.57.0",
+    "mpmath>=1.3.0",
     "pyyaml>=6.0",
     "matplotlib>=3.7.0",
 ]
@@ -52,21 +54,24 @@ report = [
     "matplotlib>=3.7.0",
 ]
 at = []
+supervised = ["psutil>=5.9"]
+mcp = ["mcp>=1.0.0"]
 
 [project.urls]
-Homepage = "https://github.com/weifengsd/acoustics-agent"
+Homepage = "http://uacomm.com"
 Repository = "https://github.com/weifengsd/acoustics-agent"
-Documentation = "https://github.com/weifengsd/acoustics-agent/blob/main/docs/usage.md"
-Issues = "https://github.com/weifengsd/acoustics-agent/issues"
+Documentation = "http://uacomm.com"
 
 [tool.setuptools]
 packages = [
     "pyacoustics",
+    "pyacoustics.agent_tools",
     "pyacoustics.benchmarks",
+    "pyacoustics.mcp",
     "pyacoustics.postprocessing",
     "pyacoustics.solvers",
     "pyacoustics.solvers.bellhop",
     "pyacoustics.solvers.bellhop3d",
     "pyacoustics.solvers.kraken",
-    "skills",
+    "pyacoustics.solvers.legacy",
 ]

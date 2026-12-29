@@ -46,6 +46,11 @@ class PostprocessingBenchmarkMatrix:
     rows: tuple[BenchmarkRow, ...]
 
 
+def _default_at_munkts_rts_fixture() -> Path:
+    project_root = Path(__file__).resolve().parents[2]
+    return project_root.parent / "at" / "tests" / "MunkTS" / "MunkS.rts.mat"
+
+
 def postprocessing_smoke_thresholds() -> BenchmarkThresholds:
     """Return smoke thresholds for canonical post-processing payload parity."""
 
@@ -612,8 +617,8 @@ def run_postprocessing_benchmark_matrix(
             _doppler_transform_row(),
             _doppler_delay_and_sum_workflow_row(),
         ]
-        fixture_path = Path(at_munkts_rts_fixture) if at_munkts_rts_fixture is not None else None
-        if fixture_path is not None and fixture_path.exists():
+        fixture_path = Path(at_munkts_rts_fixture) if at_munkts_rts_fixture is not None else _default_at_munkts_rts_fixture()
+        if fixture_path.exists():
             rows.append(_at_real_munkts_rts_timeseries_row(fixture_path))
         if at_munkts_source_dir is not None and at_delayandsum_reference_path is not None:
             raise ValueError("Use either at_munkts_source_dir or at_delayandsum_reference_path, not both")

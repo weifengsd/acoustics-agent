@@ -1,30 +1,24 @@
-# CLAUDE.md - Development Guidelines for pyacoustics
+# CLAUDE.md - Development Guidelines for `acoustics-agent` (`v2.2.0`)
 
-This document provides instructions for AI assistants and developers working on the `pyacoustics` codebase.
+This document provides instructions for AI assistants and developers working on the `acoustics-agent` codebase.
 
-## 🛠 Build & Test Commands
-- **Run All Tests**: `pytest tests/`
-- **Run Specific Test**: `pytest tests/Munk/test_munk.py`
-- **Benchmark Performance**: `python3 scripts/benchmark.py`
-- **Install in Dev Mode**: `pip install -e .`
+## Build & Test Commands
+- **Static Syntax Check**: `flake8 --select=E9,F63,F7,F82 pyacoustics/`
+- **Core Unit Tests**: `python -m pytest tests/unit/test_cli.py tests/unit/test_agent_tools.py tests/unit/test_auto_verify.py tests/unit/test_agent_workflows.py tests/unit/test_sensitivity.py tests/unit/test_ocean_data.py -q`
+- **Cross-Model Benchmark**: `python -m tools.benchmark_forward_models`
+- **Documentation Link Check**: `python tools/check_documentation.py`
+- **Install in Dev Mode**: `pip install -e ".[dev,mcp]"`
 
-## 🎨 Code Style & Standards
+## Code Style & Standards
 - **Naming**: Use `snake_case` for functions/variables and `PascalCase` for classes.
 - **Typing**: Use Python 3.10+ type hints.
-- **Physics Core**: Most physics solvers in `pyacoustics/solvers/` use **Numba** (`@njit`).
-  - Avoid creating objects (classes/dicts) inside jitted functions.
-  - Use NumPy arrays for all numerical data.
-  - Ensure all types are inferable by Numba (avoid list of mixed types).
-- **Configuration**: Always use `dataclasses` in `pyacoustics/schema.py`. Avoid external dependencies like Pydantic for core logic.
-- **Formatting**: Adhere to PEP 8 standards.
+- **Physics Core**: Hot numerical kernels in `pyacoustics/solvers/` use **Numba** (`@njit` / `@njit(parallel=True)` + `prange`).
+  - Avoid creating Python objects (classes/dicts) inside jitted functions.
+  - Keep parallel kernels cross-platform (macOS / Windows / Linux, FP64, thread-private buffers, deterministic reduction).
+- **Configuration**: Use `dataclasses` in `pyacoustics/schema.py`. Keep core dependencies lightweight (optional extras such as `.[mcp]` belong in `pyproject.toml` `[project.optional-dependencies]`).
+- **Layer Decoupling**: Never import LLM SDKs or prompts into `pyacoustics/solvers/` or `pyacoustics/forward.py`.
 
-## 🧱 Architecture Overview
-- **Engine**: `pyacoustics/simulation.py` is the main entry point.
-- **Config**: `pyacoustics/config.py` handles YAML to dataclass mapping.
-- **Skills**: AI-facing tools are in `skills/`. These should remain high-level and easy for an LLM to call.
-- **Testing**: Every new environment or feature must have a corresponding test directory in `tests/`.
-
-## 🤝 Contribution Workflow
-1. Use `skills/make_env.py` to generate new test scenarios.
-2. Verify performance using `scripts/benchmark.py`.
-3. Ensure 100% test pass rate before pushing to `main`.
+## Architecture Overview
+- **Physics Core**: `pyacoustics/solvers/`, `pyacoustics/forward.py`, `pyacoustics/models.py`, `pyacoustics/sensitivity.py`, `pyacoustics/ocean_data.py`.
+- **Agent Tooling & MCP**: `pyacoustics/agent_tools/` and `pyacoustics/mcp/server.py` (14 tools + 4 read-only resources).
+- **CLI & Host Skill**: `pyacoustics/cli.py` (`run`, `tools`, `mcp`, `study`) and `skills/SKILL.md`.

@@ -115,10 +115,10 @@ def test_compute_modes_uses_media_density_for_normalization():
         media_rho=media_rho,
     )
 
-    density = np.ones(N + 1)
-    density[N // 2 :] = 1.5
-    integrand = modes[0] ** 2 / density
-    integral = h * (0.5 * integrand[0] + np.sum(integrand[1:-1]) + 0.5 * integrand[-1])
+    integral = sum(
+        np.trapezoid(modes[0, start:end + 1] ** 2, dx=h) / rho
+        for start, end, rho in zip(media_start, media_end, media_rho)
+    )
 
     np.testing.assert_allclose(integral, 1.0, rtol=1e-5)
 

@@ -3,6 +3,7 @@ import numpy as np
 from pyacoustics.benchmarks import (
     bellhop3d_smoke_thresholds,
     bellhop_smoke_thresholds,
+    bellhop_thresholds_by_kind,
     canonical_bellhop3d_arrival_benchmark_cases,
     canonical_bellhop3d_benchmark_cases,
     canonical_bellhop3d_ray_benchmark_cases,
@@ -250,6 +251,18 @@ def test_canonical_bellhop_benchmark_cases_cover_core_parity_kinds():
         assert complex_ray_centered_case.kind == "tl"
         assert complex_ray_centered_case.config.solver.beam_type == "geometric_hat_ray_centered"
         assert np.asarray(complex_ray_centered_case.r_grid).size >= 2
+
+    calibrated_ray_centered_cases = [
+        case for case in complex_ray_centered_cases if case.thresholds is not None
+    ]
+    assert {case.name for case in calibrated_ray_centered_cases} == {
+        "sloping-bathymetry-ray-centered-hat-tl",
+        "sloping-bathymetry-ray-centered-hat-semicoherent-tl",
+        "bottom-reflection-table-ray-centered-hat-semicoherent-tl",
+        "range-dependent-ssp-sloping-bathymetry-ray-centered-hat-tl",
+        "range-dependent-ssp-sloping-bathymetry-ray-centered-hat-semicoherent-tl",
+    }
+    assert all(case.thresholds.min_values["sample_count"] == 2.0 for case in calibrated_ray_centered_cases)
 
     iso_direct_tl_cases = [
         case for case in cases if case.name in {"iso-direct-coherent-tl", "iso-direct-incoherent-tl"}
@@ -544,12 +557,18 @@ def test_canonical_kraken_benchmark_cases_cover_calib_like_tl_case():
     assert calib.config.solver.type == "normal_modes"
     assert np.allclose(calib.r_grid, [2500.0])
     assert np.allclose(calib.z_grid, [50.0])
+    assert all(case.thresholds is not None for case in cases)
+    assert calib.thresholds.max_values["tl_mae_db"] == 0.05
+    assert calib.thresholds.max_values["tl_max_abs_db"] == 0.05
+    assert calib.thresholds.equals["field_completed_without_errors"] is True
 
     wide_grid = next(case for case in cases if case.name == "kraken-rigid-wide-receiver-grid")
     assert wide_grid.config.solver.phase_speed_limits == (1430.0, 1800.0)
     assert wide_grid.config.solver.mesh_multiplier == [1, 3]
     assert np.allclose(wide_grid.r_grid, [600.0, 1400.0, 2600.0, 4200.0])
     assert np.allclose(wide_grid.z_grid, [20.0, 55.0, 95.0, 130.0])
+    assert wide_grid.thresholds.max_values["tl_mae_db"] == 0.005
+    assert wide_grid.thresholds.max_values["tl_max_abs_db"] == 0.02
     assert calib.config.solver.phase_speed_limits == (1450.0, 1650.0)
 
     deep_gradient = next(case for case in cases if case.name == "kraken-rigid-deep-gradient-grid")
@@ -683,6 +702,8 @@ def test_canonical_kraken_benchmark_cases_cover_calib_like_tl_case():
     assert lossy.config.environment.bottom.attenuation_s == 0.8
     assert lossy.config.solver.n_mesh_points == 1200
     assert lossy.config.solver.mesh_multiplier == [1, 2, 4, 8]
+    assert lossy.thresholds.max_values["tl_mae_db"] == 0.04
+    assert lossy.thresholds.max_values["tl_max_abs_db"] == 0.08
 
     lossy_field_x = next(case for case in cases if case.name == "kraken-lossy-elastic-field-x-line-grid")
     assert lossy_field_x.config.solver.field_option == "XC"
@@ -1060,9 +1081,10 @@ def test_canonical_bellhop3d_arrival_benchmark_cases_cover_arrival_parity():
 def test_canonical_benchmark_thresholds_are_matrix_friendly():
     bellhop3d_thresholds = bellhop3d_smoke_thresholds()
     bellhop_thresholds = bellhop_smoke_thresholds()
+    bellhop_by_kind = bellhop_thresholds_by_kind()
     kraken_thresholds = kraken_smoke_thresholds()
 
-    assert bellhop3d_thresholds.ignore_missing
+    assert not bellhop3d_thresholds.ignore_missing
     assert bellhop3d_thresholds.max_values["tl_mae_db"] == 1.0
     assert bellhop3d_thresholds.min_values["sample_count"] == 1.0
     assert bellhop_thresholds.ignore_missing
@@ -1073,7 +1095,12 @@ def test_canonical_benchmark_thresholds_are_matrix_friendly():
     assert bellhop_thresholds.min_values["sample_count"] == 1.0
     assert bellhop_thresholds.min_values["match_fraction"] == 0.5
     assert bellhop_thresholds.min_values["bounce_match_fraction"] == 0.98
-    assert kraken_thresholds.ignore_missing
+    assert set(bellhop_by_kind) == {"tl", "arrival", "ray"}
+    assert all(not thresholds.ignore_missing for thresholds in bellhop_by_kind.values())
+    assert bellhop_by_kind["tl"].min_values["sample_count"] == 1.0
+    assert bellhop_by_kind["arrival"].min_values["matched_count"] == 1.0
+    assert bellhop_by_kind["ray"].max_values["depth_p90_abs_m"] == 0.02
+    assert not kraken_thresholds.ignore_missing
     assert kraken_thresholds.min_values["sample_count"] == 1.0
     assert kraken_thresholds.equals["at_error_count"] == 0
     assert kraken_thresholds.equals["at_fatal_error_count"] == 0

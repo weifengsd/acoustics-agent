@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 import subprocess
 
@@ -72,7 +71,9 @@ def test_compare_timeseries_reports_error_metrics():
 def test_postprocessing_benchmark_matrix_includes_doppler_transform_row():
     matrix = run_postprocessing_benchmark_matrix(thresholds=postprocessing_smoke_thresholds())
 
-    assert len(matrix.rows) == 10
+    at_root = os.environ.get("AT_SAMPLE_ROOT", "")
+    real_rts_fixture = Path(at_root) / "tests/MunkTS/MunkS.rts.mat" if at_root else Path("__missing_at_fixture__")
+    assert len(matrix.rows) == (11 if real_rts_fixture.exists() else 10)
     assert all(row["passed"] for row in matrix.rows)
     ascii_row = next(
         row
@@ -118,6 +119,12 @@ def test_postprocessing_benchmark_matrix_includes_doppler_transform_row():
     assert doppler_workflow_row["postprocessing_doppler_trace_count"] == 8
     assert doppler_workflow_row["postprocessing_doppler_velocity_bin_count"] == 3
     assert doppler_workflow_row["postprocessing_receiver_bearing_count"] == 2
+    if real_rts_fixture.exists():
+        real_rts_row = next(row for row in matrix.rows if row["kind"] == "postprocessing_at_real_rts_timeseries")
+        assert real_rts_row["sample_count"] == 10010
+        assert real_rts_row["timeseries_max_abs"] == 0.0
+        assert real_rts_row["postprocessing_time_sample_count"] == 1001
+        assert real_rts_row["postprocessing_receiver_depth_count"] == 10
 
 
 def test_write_postprocessing_report_plots_outputs_png_files(tmp_path):
@@ -697,12 +704,10 @@ def test_postprocessing_benchmark_matrix_requires_complete_external_delayandsum_
 
 
 def test_read_rts_timeseries_normalizes_at_mat_payload_to_time_major():
-    fixture_value = os.environ.get("AT_MUNKTS_RTS_FIXTURE")
-    if not fixture_value:
-        pytest.skip("AT_MUNKTS_RTS_FIXTURE is not set")
-    payload_path = Path(fixture_value)
-    if not payload_path.is_file():
-        pytest.skip("AT_MUNKTS_RTS_FIXTURE does not point to a file")
+    at_root = os.environ.get("AT_SAMPLE_ROOT", "")
+    payload_path = Path(at_root) / "tests/MunkTS/MunkS.rts.mat" if at_root else Path("__missing_at_fixture__")
+    if not payload_path.exists():
+        pytest.skip("AT MunkTS .rts.mat fixture is not available")
 
     payload = read_rts_timeseries(payload_path)
 

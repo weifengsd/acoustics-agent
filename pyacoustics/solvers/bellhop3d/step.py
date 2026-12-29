@@ -2,146 +2,124 @@ import numpy as np
 from numba import njit
 from pyacoustics.environment import evaluate_hexahedral_ssp_3d, evaluate_linear_ssp, evaluate_spline_ssp, evaluate_n2linear_ssp
 
-@njit(fastmath=True)
-def initialize_ray_3d(x_0: float, y_0: float, z_0: float, alpha_elev_deg: float, alpha_azim_deg: float, c_0: float):
-    """Initializes a 3D ray trajectory in Cartesian coordinates."""
-    elev_rad = np.radians(alpha_elev_deg)
-    azim_rad = np.radians(alpha_azim_deg)
-
-    # 3D Direction cosines (xi, eta, zeta)
-    xi = np.cos(elev_rad) * np.cos(azim_rad) / c_0
-    eta = np.cos(elev_rad) * np.sin(azim_rad) / c_0
-    zeta = np.sin(elev_rad) / c_0
-
-    return x_0, y_0, z_0, xi, eta, zeta, 0.0
 
 @njit(fastmath=True)
-def step3d_kinematic(
-    h: float, x: float, y: float, z: float, xi: float, eta: float, zeta: float, tau: float, phi: float,
-    ssp_type: int, z_arr: np.ndarray, c_arr: np.ndarray, c_coeffs: np.ndarray,
-    ssp3d_x: np.ndarray, ssp3d_y: np.ndarray, ssp3d_z: np.ndarray, ssp3d_c: np.ndarray
-):
-    """
-    Integrates the 3D Eikonal equations using weighted RK2 (Heun's method).
-    Matches AT Step3DMod.f90 Phase 1 & 2 logic.
-    """
-    halfh = 0.5 * h
+def initialize_ray_3d(x_0, y_0, z_0, alpha_elev_deg, alpha_azim_deg, c_0):
+    elev = np.radians(alpha_elev_deg)
+    azim = np.radians(alpha_azim_deg)
+    return (x_0, y_0, z_0, np.cos(elev) * np.cos(azim) / c_0,
+            np.cos(elev) * np.sin(azim) / c_0, np.sin(elev) / c_0, 0.0)
 
-    # Stage 1 (Euler predictor - half step)
+
+@njit(fastmath=True)
+def evaluate_ssp_3d(x, y, z, ssp_type, z_arr, c_arr, c_coeffs,
+                    ssp3d_x, ssp3d_y, ssp3d_z, ssp3d_c):
+    """Return c, its gradient and czz using the existing AT interpolation rules."""
     if ssp_type == 0:
-        c0, dc_dz0, _ = evaluate_linear_ssp(z, z_arr, c_arr)
-        dc_dx0, dc_dy0 = 0.0, 0.0
+        c, cz, czz = evaluate_linear_ssp(z, z_arr, c_arr)
     elif ssp_type == 1:
-        c0, dc_dz0, _ = evaluate_spline_ssp(z, z_arr, c_coeffs)
-        dc_dx0, dc_dy0 = 0.0, 0.0
+        c, cz, czz = evaluate_spline_ssp(z, z_arr, c_coeffs)
     elif ssp_type == 2:
-        c0, dc_dz0, _ = evaluate_n2linear_ssp(z, z_arr, c_arr)
-        dc_dx0, dc_dy0 = 0.0, 0.0
+        c, cz, czz = evaluate_n2linear_ssp(z, z_arr, c_arr)
     else:
-        c0, dc_dx0, dc_dy0, dc_dz0, _ = evaluate_hexahedral_ssp_3d(
-            x, y, z, ssp3d_x, ssp3d_y, ssp3d_z, ssp3d_c
-        )
+        # AT's H evaluator sets all Hessian entries to zero inside a cell.
+        return evaluate_hexahedral_ssp_3d(x, y, z, ssp3d_x, ssp3d_y, ssp3d_z, ssp3d_c)
+    return c, 0.0, 0.0, cz, czz
 
-    csq0 = c0 * c0
-
-    # Half-step Euler
-    x1 = x + halfh * (c0 * xi)
-    y1 = y + halfh * (c0 * eta)
-    z1 = z + halfh * (c0 * zeta)
-    xi1 = xi - halfh * dc_dx0 / csq0
-    eta1 = eta - halfh * dc_dy0 / csq0
-    zeta1 = zeta - halfh * dc_dz0 / csq0
-    denom0 = xi * xi + eta * eta
-    if denom0 > 1.0e-20:
-        dphi0 = (1.0 / c0) * zeta * (eta * dc_dx0 - xi * dc_dy0) / denom0
-    else:
-        dphi0 = 0.0
-
-    # Stage 2 (Corrector - full step evaluation at mid-point)
-    if ssp_type == 0:
-        c1, dc_dz1, _ = evaluate_linear_ssp(z1, z_arr, c_arr)
-        dc_dx1, dc_dy1 = 0.0, 0.0
-    elif ssp_type == 1:
-        c1, dc_dz1, _ = evaluate_spline_ssp(z1, z_arr, c_coeffs)
-        dc_dx1, dc_dy1 = 0.0, 0.0
-    elif ssp_type == 2:
-        c1, dc_dz1, _ = evaluate_n2linear_ssp(z1, z_arr, c_arr)
-        dc_dx1, dc_dy1 = 0.0, 0.0
-    else:
-        c1, dc_dx1, dc_dy1, dc_dz1, _ = evaluate_hexahedral_ssp_3d(
-            x1, y1, z1, ssp3d_x, ssp3d_y, ssp3d_z, ssp3d_c
-        )
-
-    csq1 = c1 * c1
-
-    # AT Step3D uses hw0/hw1 blending. With a fixed accepted step this reduces
-    # to equal half-step weights and avoids the more dissipative pure midpoint
-    # update previously used here.
-    hw0 = 0.5 * h
-    hw1 = 0.5 * h
-    x_new = x + hw0 * (c0 * xi) + hw1 * (c1 * xi1)
-    y_new = y + hw0 * (c0 * eta) + hw1 * (c1 * eta1)
-    z_new = z + hw0 * (c0 * zeta) + hw1 * (c1 * zeta1)
-    xi_new = xi - hw0 * dc_dx0 / csq0 - hw1 * dc_dx1 / csq1
-    eta_new = eta - hw0 * dc_dy0 / csq0 - hw1 * dc_dy1 / csq1
-    zeta_new = zeta - hw0 * dc_dz0 / csq0 - hw1 * dc_dz1 / csq1
-    tau_new = tau + hw0 / c0 + hw1 / c1
-    denom1 = xi1 * xi1 + eta1 * eta1
-    if denom1 > 1.0e-20:
-        dphi1 = (1.0 / c1) * zeta1 * (eta1 * dc_dx1 - xi1 * dc_dy1) / denom1
-    else:
-        dphi1 = 0.0
-    phi_new = phi + hw0 * dphi0 + hw1 * dphi1
-
-    return x_new, y_new, z_new, xi_new, eta_new, zeta_new, tau_new, phi_new
 
 @njit(fastmath=True)
-def step3d_dynamic(
-    h: float, c: float,
-    q11: complex, q12: complex, q21: complex, q22: complex,
-    p11: complex, p12: complex, p21: complex, p22: complex,
-    c_nn11: float, c_nn12: float, c_nn21: float, c_nn22: float
-):
+def ray_rhs_3d(state, medium):
+    """Eikonal, real travel-time and ray-frame rotation derivatives."""
+    x, y, z, xi, eta, zeta, tau, phi = state
+    c, cx, cy, cz, _ = medium
+    denom = xi * xi + eta * eta
+    dphi = zeta * (eta * cx - xi * cy) / (c * denom) if denom > 1e-20 else 0.0
+    return c * xi, c * eta, c * zeta, -cx / c**2, -cy / c**2, -cz / c**2, 1.0 / c, dphi
+
+
+@njit(fastmath=True)
+def euler_midpoint_3d(state, rhs, predictor_h):
+    halfh = 0.5 * predictor_h
+    return (state[0] + halfh * rhs[0], state[1] + halfh * rhs[1],
+            state[2] + halfh * rhs[2], state[3] + halfh * rhs[3],
+            state[4] + halfh * rhs[4], state[5] + halfh * rhs[5],
+            state[6] + halfh * rhs[6], state[7] + halfh * rhs[7])
+
+
+@njit(fastmath=True)
+def finish_step_3d(state, rhs0, rhs1, predictor_h, accepted_h):
+    """AT modified midpoint: preserve the predictor after second-stage reduction."""
+    hw1 = accepted_h * accepted_h / predictor_h
+    hw0 = accepted_h - hw1
+    return (state[0] + hw0 * rhs0[0] + hw1 * rhs1[0],
+            state[1] + hw0 * rhs0[1] + hw1 * rhs1[1],
+            state[2] + hw0 * rhs0[2] + hw1 * rhs1[2],
+            state[3] + hw0 * rhs0[3] + hw1 * rhs1[3],
+            state[4] + hw0 * rhs0[4] + hw1 * rhs1[4],
+            state[5] + hw0 * rhs0[5] + hw1 * rhs1[5],
+            state[6] + hw0 * rhs0[6] + hw1 * rhs1[6],
+            state[7] + hw0 * rhs0[7] + hw1 * rhs1[7])
+
+
+@njit(fastmath=True)
+def step3d_kinematic(h, x, y, z, xi, eta, zeta, tau, phi,
+                     ssp_type, z_arr, c_arr, c_coeffs,
+                     ssp3d_x, ssp3d_y, ssp3d_z, ssp3d_c, predictor_h=None):
+    """Advance a full or second-stage-shortened AT modified-midpoint step.
+
+    h is the accepted step. predictor_h is the first-stage reduced step, when
+    different. Boundary/grid event detection belongs to the tracer.
     """
-    Integrates the 3D Dynamic Ray Tracing (DRT) matrix equations using RK2.
-    Matches AT Step3DMod.f90 phase 1 & 2 logic for p_tilde, q_tilde etc.
-    dQ/ds = c * P
-    dP/ds = - (1/c^2) * C_nn * Q
+    initial_h = h if predictor_h is None else predictor_h
+    state = (x, y, z, xi, eta, zeta, tau, phi)
+    medium0 = evaluate_ssp_3d(x, y, z, ssp_type, z_arr, c_arr, c_coeffs,
+                              ssp3d_x, ssp3d_y, ssp3d_z, ssp3d_c)
+    rhs0 = ray_rhs_3d(state, medium0)
+    mid = euler_midpoint_3d(state, rhs0, initial_h)
+    medium1 = evaluate_ssp_3d(mid[0], mid[1], mid[2], ssp_type, z_arr, c_arr, c_coeffs,
+                              ssp3d_x, ssp3d_y, ssp3d_z, ssp3d_c)
+    return finish_step_3d(state, rhs0, ray_rhs_3d(mid, medium1), initial_h, h)
+
+
+@njit(fastmath=True)
+def normal_curvature_3d(state, medium):
+    """Project the supported SSP Hessian into the transported ray frame."""
+    c, _, _, _, czz = medium
+    rl = c * np.sqrt(state[3]**2 + state[4]**2)
+    e1z = -rl * np.cos(state[7])
+    e2z = -rl * np.sin(state[7])
+    return czz * e1z**2, czz * e1z * e2z, czz * e1z * e2z, czz * e2z**2
+
+
+@njit(fastmath=True)
+def step3d_dynamic(h, c, q11, q12, q21, q22, p11, p12, p21, p22,
+                   c_nn11, c_nn12, c_nn21, c_nn22,
+                   predictor_h=None, midpoint_medium=None):
+    """Advance Q/P with the same AT stages and accepted step as the ray.
+
+    midpoint_medium is (c, cnn11, cnn12, cnn21, cnn22). The optional constant
+    medium default preserves the standalone helper's existing calling API.
     """
-    halfh = 0.5 * h
-    csq = c * c
-    coef = -1.0 / csq
-
-    # Stage 1: Half-step Euler
-    dq11_1 = halfh * c * p11
-    dq12_1 = halfh * c * p12
-    dq21_1 = halfh * c * p21
-    dq22_1 = halfh * c * p22
-
-    dp11_1 = halfh * coef * (c_nn11 * q11 + c_nn12 * q21)
-    dp12_1 = halfh * coef * (c_nn11 * q12 + c_nn12 * q22)
-    dp21_1 = halfh * coef * (c_nn21 * q11 + c_nn22 * q21)
-    dp22_1 = halfh * coef * (c_nn21 * q12 + c_nn22 * q22)
-
-    q11_mid = q11 + dq11_1
-    q12_mid = q12 + dq12_1
-    q21_mid = q21 + dq21_1
-    q22_mid = q22 + dq22_1
-    p11_mid = p11 + dp11_1
-    p12_mid = p12 + dp12_1
-    p21_mid = p21 + dp21_1
-    p22_mid = p22 + dp22_1
-
-    hw0 = 0.5 * h
-    hw1 = 0.5 * h
-    q11_new = q11 + hw0 * c * p11 + hw1 * c * p11_mid
-    q12_new = q12 + hw0 * c * p12 + hw1 * c * p12_mid
-    q21_new = q21 + hw0 * c * p21 + hw1 * c * p21_mid
-    q22_new = q22 + hw0 * c * p22 + hw1 * c * p22_mid
-
-    p11_new = p11 + hw0 * coef * (c_nn11 * q11 + c_nn12 * q21) + hw1 * coef * (c_nn11 * q11_mid + c_nn12 * q21_mid)
-    p12_new = p12 + hw0 * coef * (c_nn11 * q12 + c_nn12 * q22) + hw1 * coef * (c_nn11 * q12_mid + c_nn12 * q22_mid)
-    p21_new = p21 + hw0 * coef * (c_nn21 * q11 + c_nn22 * q21) + hw1 * coef * (c_nn21 * q11_mid + c_nn22 * q21_mid)
-    p22_new = p22 + hw0 * coef * (c_nn21 * q12 + c_nn22 * q22) + hw1 * coef * (c_nn21 * q12_mid + c_nn22 * q22_mid)
-
-    return q11_new, q12_new, q21_new, q22_new, p11_new, p12_new, p21_new, p22_new
+    initial_h = h if predictor_h is None else predictor_h
+    halfh = 0.5 * initial_h
+    c1, a11, a12, a21, a22 = (c, c_nn11, c_nn12, c_nn21, c_nn22) if midpoint_medium is None else midpoint_medium
+    coef = -1.0 / c**2
+    coef1 = -1.0 / c1**2
+    q11m, q12m = q11 + halfh * c * p11, q12 + halfh * c * p12
+    q21m, q22m = q21 + halfh * c * p21, q22 + halfh * c * p22
+    p11m = p11 + halfh * coef * (c_nn11 * q11 + c_nn12 * q21)
+    p12m = p12 + halfh * coef * (c_nn11 * q12 + c_nn12 * q22)
+    p21m = p21 + halfh * coef * (c_nn21 * q11 + c_nn22 * q21)
+    p22m = p22 + halfh * coef * (c_nn21 * q12 + c_nn22 * q22)
+    hw1 = h * h / initial_h
+    hw0 = h - hw1
+    return (
+        q11 + hw0 * c * p11 + hw1 * c1 * p11m,
+        q12 + hw0 * c * p12 + hw1 * c1 * p12m,
+        q21 + hw0 * c * p21 + hw1 * c1 * p21m,
+        q22 + hw0 * c * p22 + hw1 * c1 * p22m,
+        p11 + hw0 * coef * (c_nn11 * q11 + c_nn12 * q21) + hw1 * coef1 * (a11 * q11m + a12 * q21m),
+        p12 + hw0 * coef * (c_nn11 * q12 + c_nn12 * q22) + hw1 * coef1 * (a11 * q12m + a12 * q22m),
+        p21 + hw0 * coef * (c_nn21 * q11 + c_nn22 * q21) + hw1 * coef1 * (a21 * q11m + a22 * q21m),
+        p22 + hw0 * coef * (c_nn21 * q12 + c_nn22 * q22) + hw1 * coef1 * (a21 * q12m + a22 * q22m),
+    )

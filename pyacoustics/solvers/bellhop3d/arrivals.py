@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from typing import Iterator
 
 import numpy as np
 
 from pyacoustics.postprocessing.delay_and_sum import ArrivalData, ArrivalRecord, write_arrivals_ascii
 from pyacoustics.schema import SimulationConfig
 from pyacoustics.solvers.bellhop3d.core import PyBellhop3D
+from pyacoustics.solvers.bellhop3d.beam import receiver_in_segment_range, last_range_segment, closed_terminal_range
+from pyacoustics.solvers.bellhop3d.domain import projected_terminal_state, terminal_unit_tangent
 
 
 @dataclass
@@ -67,7 +70,7 @@ def _interp_angle_rad(a0: float, a1: float, frac: float) -> float:
     return float(a0 + frac * delta)
 
 
-def _nearest_segment_arrival(
+def _segment_arrivals_3d(
     *,
     receiver_x: float,
     receiver_y: float,
@@ -96,10 +99,15 @@ def _nearest_segment_arrival(
     phase_path: np.ndarray | None = None,
     top_bounce_path: np.ndarray | None = None,
     bottom_bounce_path: np.ndarray | None = None,
-) -> Bellhop3DArrival | None:
-    best: Bellhop3DArrival | None = None
+    at_receiver_grid: bool = False,
+    terminal_derivatives=None,
+) -> Iterator[Bellhop3DArrival]:
 
     receiver = np.array([receiver_x, receiver_y, receiver_z], dtype=np.float64)
+    source_xy = np.array([x_path[0], y_path[0]])
+    receiver_range = float(np.linalg.norm(receiver[:2] - source_xy))
+    terminal_step = last_range_segment(x_path, y_path, z_path, source_xy[0], source_xy[1], np.sqrt(np.finfo(float).eps))
+    terminal_range=closed_terminal_range(x_path,y_path,z_path,source_xy[0],source_xy[1],terminal_step)
     for idx in range(len(x_path) - 1):
         p0 = np.array([x_path[idx], y_path[idx], z_path[idx]], dtype=np.float64)
         p1 = np.array([x_path[idx + 1], y_path[idx + 1], z_path[idx + 1]], dtype=np.float64)
@@ -109,15 +117,27 @@ def _nearest_segment_arrival(
             continue
 
         frac = float(np.dot(receiver - p0, delta) / seg_len2)
-        if frac < 0.0 or frac >= 1.0:
+        if at_receiver_grid:
+            r0 = float(np.linalg.norm(p0[:2] - source_xy))
+            r1 = float(np.linalg.norm(p1[:2] - source_xy))
+            if not receiver_in_segment_range(receiver_range, r0, r1, idx+1 == terminal_step,terminal_range):
+                continue
+            if np.dot(receiver[:2] - source_xy, p0[:2] - source_xy) < 0:
+                continue
+        elif frac < 0.0 or frac >= 1.0:
             continue
 
         closest = p0 + frac * delta
         miss = float(np.linalg.norm(receiver - closest))
 
         tangent = delta / np.sqrt(seg_len2)
+        tangent=np.array(terminal_unit_tangent(tangent[0],tangent[1],tangent[2],np.sqrt(seg_len2),idx+1,
+            terminal_derivatives,tau_path[idx],c_src))
+        frac=float(np.dot(receiver-p0,tangent)/np.sqrt(seg_len2))
+        closest=p0+frac*np.sqrt(seg_len2)*tangent
+        miss=float(np.linalg.norm(receiver-closest))
         horizontal = float(np.hypot(tangent[0], tangent[1]))
-        phi = _interp_angle_rad(float(phi_path[idx]), float(phi_path[idx + 1]), frac)
+        phi = float(phi_path[idx + 1]) if at_receiver_grid else _interp_angle_rad(float(phi_path[idx]), float(phi_path[idx + 1]), frac)
         if horizontal > 1.0e-10:
             cos_phi = np.cos(phi)
             sin_phi = np.sin(phi)
@@ -139,12 +159,28 @@ def _nearest_segment_arrival(
             e1 = np.array([1.0, 0.0, 0.0])
             e2 = np.array([0.0, 1.0, 0.0])
 
-        q11 = q11_path[idx] + frac * (q11_path[idx + 1] - q11_path[idx])
-        q12 = q12_path[idx] + frac * (q12_path[idx + 1] - q12_path[idx])
-        q21 = q21_path[idx] + frac * (q21_path[idx + 1] - q21_path[idx])
-        q22 = q22_path[idx] + frac * (q22_path[idx + 1] - q22_path[idx])
+        q11,q12,q21,q22,tau=projected_terminal_state(
+            q11_path[idx],q12_path[idx],q21_path[idx],q22_path[idx],
+            q11_path[idx+1],q12_path[idx+1],q21_path[idx+1],q22_path[idx+1],
+            tau_path[idx],tau_path[idx+1],frac,frac*np.sqrt(seg_len2),np.sqrt(seg_len2),idx+1,
+            terminal_derivatives,c_src)
         scale_tilde = d_elev
         scale_hat = d_azim * abs(np.cos(np.radians(launch_elev_deg)))
+        if at_receiver_grid:
+            a0 = np.hypot(abs(q11_path[idx]),abs(q21_path[idx])) * scale_tilde
+            a1 = np.hypot(abs(q11_path[idx+1]),abs(q21_path[idx+1])) * scale_tilde
+            b0 = np.hypot(abs(q12_path[idx]),abs(q22_path[idx])) * scale_hat
+            b1 = np.hypot(abs(q12_path[idx+1]),abs(q22_path[idx+1])) * scale_hat
+            diagonal = np.hypot(max(a0,a1),max(b0,b1))
+            if receiver_range <= 0:
+                continue
+            receiver_direction = (receiver[:2]-source_xy)/receiver_range
+            normal_z = float(np.dot(tangent[:2],receiver_direction))
+            if abs(normal_z) < 1e-9:
+                continue
+            half_depth = beam_window*diagonal/abs(normal_z)
+            if receiver_z < min(p0[2],p1[2])-half_depth or receiver_z > max(p0[2],p1[2])+half_depth:
+                continue
         q11_scaled = q11 * scale_tilde
         q21_scaled = q21 * scale_tilde
         q12_scaled = q12 * scale_hat
@@ -159,14 +195,13 @@ def _nearest_segment_arrival(
         m_dist = abs(float(np.dot(offset, e2)))
         a_ell = abs((-q12_scaled * m_dist + q22_scaled * n_dist) / det_q_scaled)
         b_ell = abs((q11_scaled * m_dist - q21_scaled * n_dist) / det_q_scaled)
-        if miss > tolerance_m and a_ell + b_ell >= beam_window:
+        if (at_receiver_grid or miss > tolerance_m) and a_ell + b_ell > beam_window:
             continue
 
-        c_t = c_path[idx] + frac * (c_path[idx + 1] - c_path[idx])
+        c_t = c_path[idx+1] if at_receiver_grid else c_path[idx] + frac * (c_path[idx + 1] - c_path[idx])
         amp_endpoint = amp_path[idx + 1]
         decay = np.exp(-0.5 * (a_ell**2 + b_ell**2))
         base_amplitude = (c_t / c_src) * abs(amp_endpoint) * decay / (2.0 * np.pi * np.sqrt(abs(det_q)))
-        tau = tau_path[idx] + frac * (tau_path[idx + 1] - tau_path[idx])
 
         caustic_phase = 0.0
         det_old = q11_path[0] * q22_path[0] - q12_path[0] * q21_path[0]
@@ -193,7 +228,7 @@ def _nearest_segment_arrival(
         bottom_bounces = int(num_bottom_bounces if bottom_bounce_path is None else bottom_bounce_path[idx + 1])
         arrival = Bellhop3DArrival(
             amplitude=amplitude,
-            delay=complex(tau, 0.0),
+            delay=complex(tau),
             src_decl_angle=float(launch_elev_deg),
             src_azim_angle=float(launch_azim_deg),
             rcvr_decl_angle=rcvr_decl,
@@ -203,10 +238,12 @@ def _nearest_segment_arrival(
             distance_to_receiver=miss,
             phase_rad=phase_rad,
         )
-        if best is None or arrival.distance_to_receiver < best.distance_to_receiver:
-            best = arrival
+        yield arrival
 
-    return best
+
+def _nearest_segment_arrival(**kwargs) -> Bellhop3DArrival | None:
+    """Keep the legacy nearest-point helper; receiver grids retain all crossings."""
+    return min(_segment_arrivals_3d(**kwargs),key=lambda a:a.distance_to_receiver,default=None)
 
 
 def _append_arrival_at_style(
@@ -295,17 +332,16 @@ def compute_arrival_grid_3d(
 ) -> ArrivalData:
     """Compute a native Bellhop3D arrivals grid from traced 3D ray paths.
 
-    This is a geometric extraction layer over the existing 3D ray fan: each
-    receiver is matched to nearby ray segments and the arrival fields are
-    linearly interpolated along the best segment for each ray. It establishes a
-    native 3D ``ArrivalData`` path and AT-compatible ``.arr`` output support;
-    full AT-style 3D eigenray search/grouping remains a separate refinement.
+    Receiver ownership follows AT's horizontal range bracket. Projection onto
+    a ray segment may fall outside [0, 1], as in Influence3DGeoGaussianCart.
+    Every valid repeated crossing is retained in ray-segment order before the
+    existing AT arrival grouping and strongest-arrival limit are applied.
     """
 
     if config.solver.type != "bellhop3d":
         raise ValueError("compute_arrival_grid_3d requires a Bellhop3D solver config")
-    if max_arrivals <= 0:
-        raise ValueError("max_arrivals must be positive")
+    if isinstance(max_arrivals,bool) or not isinstance(max_arrivals,(int,np.integer)) or max_arrivals <= 0:
+        raise ValueError("max_arrivals must be a positive integer")
 
     ranges = (
         np.asarray(receiver_ranges, dtype=np.float64)
@@ -317,10 +353,11 @@ def compute_arrival_grid_3d(
         if receiver_depths is not None
         else np.asarray(config.geometry.receivers.depths, dtype=np.float64)
     )
+    configured_bearings = getattr(config.solver,"receiver_bearings",None)
     bearings = (
         np.asarray(receiver_bearings, dtype=np.float64)
         if receiver_bearings is not None
-        else np.array([0.0], dtype=np.float64)
+        else np.asarray(configured_bearings if configured_bearings is not None else [0.0],dtype=np.float64)
     )
     sources = (
         np.asarray(source_depths, dtype=np.float64)
@@ -340,10 +377,14 @@ def compute_arrival_grid_3d(
     if tolerance_m is None:
         step = float(config.solver.step_size or 10.0)
         tolerance_m = max(1.0, 0.5 * step)
-    if tolerance_m <= 0.0:
-        raise ValueError("tolerance_m must be positive")
-    if source_x_values.size == 0 or source_y_values.size == 0:
-        raise ValueError("source_x and source_y grids must not be empty")
+    if not np.isfinite(tolerance_m) or tolerance_m <= 0.0:
+        raise ValueError("tolerance_m must be finite and positive")
+    for name,values in (("receiver_ranges",ranges),("receiver_depths",depths),("receiver_bearings",bearings),
+                        ("source_depths",sources),("source_x",source_x_values),("source_y",source_y_values)):
+        if values.ndim != 1 or values.size == 0 or not np.isfinite(values).all():
+            raise ValueError(f"{name} must be a non-empty finite one-dimensional grid")
+    if np.any(ranges<0):
+        raise ValueError("receiver_ranges must be nonnegative")
 
     num_elev = max(config.solver.num_elevation_beams, 1)
     num_azim = max(config.solver.num_azimuth_beams, 1)
@@ -361,17 +402,20 @@ def compute_arrival_grid_3d(
         d_elev = 0.001
     rays_by_source = {}
     c_src_by_source = {}
+    tails_by_source = {}
     for source_depth in sources:
         for source_x_value in source_x_values:
             for source_y_value in source_y_values:
                 source_config = deepcopy(config)
+                source_config.geometry.receivers.ranges = ranges.tolist()
                 source_config.geometry.source.depths = [float(source_depth)]
                 source_config.geometry.source.x = [float(source_x_value)]
                 source_config.geometry.source.y = [float(source_y_value)]
                 source_solver = PyBellhop3D(source_config)
-                source_rays = source_solver.run_ray_tracing(include_phi=True)
+                source_rays = source_solver.run_ray_tracing(include_phi=True, record_terminal_derivatives=True)
                 key = (float(source_depth), float(source_x_value), float(source_y_value))
                 rays_by_source[key] = source_rays
+                tails_by_source[key] = getattr(source_solver,"ray_terminal_derivatives",[])
                 c_src_by_source[key] = float(source_rays[0][11][0])
 
     has_source_xy_blocks = source_x_values.size * source_y_values.size > 1
@@ -402,7 +446,7 @@ def compute_arrival_grid_3d(
                                 has_phase_path = len(ray) >= 18
                                 bounce_offset = 13 if has_phase_path else 12
                                 has_bounce_paths = len(ray) >= bounce_offset + 2
-                                arrival = _nearest_segment_arrival(
+                                candidates = _segment_arrivals_3d(
                                     receiver_x=receiver_x,
                                     receiver_y=receiver_y,
                                     receiver_z=float(receiver_depth),
@@ -410,12 +454,12 @@ def compute_arrival_grid_3d(
                                     y_path=np.asarray(ray[1], dtype=np.float64),
                                     z_path=np.asarray(ray[2], dtype=np.float64),
                                     q11_path=np.asarray(ray[3], dtype=np.complex128),
-                                    q12_path=np.asarray(ray[4], dtype=np.complex128),
-                                    q21_path=np.asarray(ray[5], dtype=np.complex128),
+                                    q12_path=np.asarray(ray[5], dtype=np.complex128),
+                                    q21_path=np.asarray(ray[4], dtype=np.complex128),
                                     q22_path=np.asarray(ray[6], dtype=np.complex128),
                                     amp_path=np.asarray(ray[7], dtype=np.complex128),
                                     phase_path=np.asarray(ray[8], dtype=np.float64) if has_phase_path else None,
-                                    tau_path=np.asarray(ray[9 if has_phase_path else 8], dtype=np.float64),
+                                    tau_path=np.asarray(ray[9 if has_phase_path else 8], dtype=np.complex128),
                                     kmah_path=np.asarray(ray[10 if has_phase_path else 9], dtype=np.float64),
                                     c_path=np.asarray(ray[11 if has_phase_path else 10], dtype=np.float64),
                                     phi_path=np.asarray(ray[12 if has_phase_path else 11], dtype=np.float64),
@@ -429,8 +473,10 @@ def compute_arrival_grid_3d(
                                     c_src=float(c_src_by_source[key]),
                                     d_elev=float(d_elev),
                                     d_azim=float(d_azim),
+                                    at_receiver_grid=True,
+                                    terminal_derivatives=(tails_by_source[key][ray_idx] if tails_by_source[key] else None),
                                 )
-                                if arrival is not None:
+                                for arrival in candidates:
                                     _append_arrival_at_style(
                                         raw,
                                         arrival,

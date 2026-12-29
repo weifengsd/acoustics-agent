@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Mapping
 
 import numpy as np
 
@@ -14,6 +14,7 @@ from pyacoustics.solvers.bellhop import arrival_parity, ray_parity, tl_parity
 
 
 BellhopBenchmarkKind = Literal["tl", "arrival", "ray"]
+BellhopBenchmarkThresholds = BenchmarkThresholds | Mapping[BellhopBenchmarkKind, BenchmarkThresholds]
 
 
 @dataclass(frozen=True)
@@ -135,7 +136,7 @@ def run_bellhop_benchmark_matrix(
     cases: list[BellhopBenchmarkCase] | tuple[BellhopBenchmarkCase, ...],
     *,
     at_bin_path: str | Path | None = None,
-    thresholds: BenchmarkThresholds | None = None,
+    thresholds: BellhopBenchmarkThresholds | None = None,
 ) -> BellhopBenchmarkMatrix:
     """Run multiple Bellhop parity cases and collect flattened benchmark rows."""
 
@@ -150,7 +151,19 @@ def run_bellhop_benchmark_matrix(
             row = _run_ray_case(case, at_bin_path=case_at_bin_path)
         else:
             raise ValueError("Bellhop benchmark kind must be one of 'tl', 'arrival', or 'ray'")
-        effective_thresholds = case.thresholds or thresholds
+        if case.thresholds is not None:
+            effective_thresholds = case.thresholds
+            threshold_source = "case"
+        elif isinstance(thresholds, BenchmarkThresholds):
+            effective_thresholds = thresholds
+            threshold_source = "suite"
+        elif thresholds is not None:
+            effective_thresholds = thresholds.get(case.kind)
+            threshold_source = "kind" if effective_thresholds is not None else "none"
+        else:
+            effective_thresholds = None
+            threshold_source = "none"
+        row["benchmark_threshold_source"] = threshold_source
         if effective_thresholds is not None:
             row = evaluate_benchmark_row(row, effective_thresholds)
         rows.append(row)
@@ -163,5 +176,6 @@ __all__ = [
     "BellhopBenchmarkCase",
     "BellhopBenchmarkKind",
     "BellhopBenchmarkMatrix",
+    "BellhopBenchmarkThresholds",
     "run_bellhop_benchmark_matrix",
 ]

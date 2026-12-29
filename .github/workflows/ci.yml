@@ -4,43 +4,72 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
-
-permissions:
-  contents: read
 
 jobs:
-  unit-tests:
+  unit-and-docs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-      - name: Install
-        run: python -m pip install -e ".[dev]"
-      - name: Unit tests
-        run: pytest tests/unit -q
-      - name: CLI smoke
-        run: |
-          acoustics-agent --help
-          acoustics-at-benchmark --help
 
-  package:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-      - name: Build wheel
+      - name: Install package with dev dependencies
         run: |
-          python -m pip install build
-          python -m build
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Static syntax and undefined-name check
+        run: |
+          flake8 --select=E9,F63,F7,F82 pyacoustics/
+
+      - name: Run core unit tests
+        run: |
+          python -m pytest \
+            tests/unit/test_cli.py \
+            tests/unit/test_agent_tools.py \
+            tests/unit/test_auto_verify.py \
+            tests/unit/test_agent_workflows.py \
+            tests/unit/test_sensitivity.py \
+            tests/unit/test_ocean_data.py \
+            tests/unit/test_config.py \
+            tests/unit/test_ocean_models.py \
+            tests/unit/test_forward.py \
+            tests/unit/test_forward_input_contracts.py \
+            tests/unit/test_saga_forward.py \
+            tests/unit/test_gama_ocean.py \
+            tests/unit/test_prepared_session.py \
+            tests/unit/test_kraken_field.py \
+            tests/unit/test_bellhop3d_boundary.py \
+            tests/unit/test_bellhop3d_contact_roots.py \
+            tests/unit/test_bellhop3d_finite_domain.py \
+            tests/unit/test_bellhop3d_province_contract.py \
+            tests/unit/test_bellhop3d_reflection_sides.py \
+            tests/unit/test_bellhop3d_scene_contract.py \
+            tests/unit/test_bellhop3d_step.py \
+            tests/unit/test_bellhop3d_turning.py \
+            tests/unit/test_bellhop3d_water.py \
+            tests/unit/test_bellhop3d_water_density.py \
+            tests/unit/test_bellhop3d_grazing_and_boundary.py \
+            tests/unit/test_bellhop3d_parallel.py \
+            tests/unit/test_s1_supplemental_reference.py \
+            tests/unit/test_weak_depth.py \
+            tests/unit/test_weak_condensed.py \
+            tests/unit/test_weak_condensed_parallel.py \
+            tests/unit/test_attenuation.py \
+            -q
+
+      - name: Check documentation links and CLI entrypoints
+        run: |
+          python tools/check_documentation.py
+          acoustics-agent --version
+          acoustics-agent --help
+          acoustics-agent tools list --json >/dev/null
+          acoustics-at-benchmark --help

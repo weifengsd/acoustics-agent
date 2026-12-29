@@ -33,6 +33,17 @@ def test_bellhop3d_default_ray_box_uses_at_style_receiver_range_margin():
     assert np.isclose(solver.box_y, 1100.0)
 
 
+def test_bellhop3d_ray_tracing_advances_past_grid_boundary_without_stalling():
+    config = _munk_slanted_terrain_bellhop3d_config()
+    config.solver.azimuth_angles = (0.0, 0.0)
+    config.solver.num_azimuth_beams = 1
+
+    rays = PyBellhop3D(config).run_ray_tracing()
+
+    assert len(rays) == config.solver.num_elevation_beams
+    assert max(len(ray[0]) for ray in rays) < 100000
+
+
 def test_compare_ray_records_3d_limits_by_horizontal_range_from_source(monkeypatch):
     config = _munk_slanted_terrain_bellhop3d_config()
     config.solver.elevation_angles = (0.0, 0.0)
@@ -163,8 +174,8 @@ def test_bellhop3d_munk_slanted_terrain_ray_parity_smoke():
     )
     row = bellhop3d_ray_benchmark_row("bellhop3d-munk-slanted-terrain-rays", metrics)
 
-    assert metrics.at_ray_count == 20
-    assert metrics.matched_ray_count == 20
+    assert metrics.at_ray_count == metrics.native_ray_count == 480
+    assert metrics.matched_ray_count == 480
     assert metrics.unmatched_at_ray_count == 0
     assert metrics.sample_count > 20000
     assert metrics.depth_p90_abs_m < 2.5
@@ -235,7 +246,7 @@ def test_simulation_exposes_bellhop3d_ray_parity_smoke():
         max_range_m=10000.0,
     )
 
-    assert metrics.at_ray_count == 20
-    assert metrics.matched_ray_count == 20
+    assert metrics.at_ray_count == metrics.native_ray_count == 480
+    assert metrics.matched_ray_count == 480
     assert metrics.unmatched_at_ray_count == 0
     assert metrics.depth_p90_abs_m < 2.5

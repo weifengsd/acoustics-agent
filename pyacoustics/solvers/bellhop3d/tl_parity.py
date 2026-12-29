@@ -117,6 +117,8 @@ def compute_native_tl_grid_3d(
     theta_grid_deg: np.ndarray,
     r_grid: np.ndarray,
     z_grid: np.ndarray,
+    *,
+    run_type: str = "C",
 ) -> np.ndarray:
     """Compute native Bellhop3D receiver-grid TL on an explicit grid."""
 
@@ -124,7 +126,16 @@ def compute_native_tl_grid_3d(
 
     native_config = _with_receiver_grid(config, theta_grid_deg, r_grid, z_grid)
     sim = Simulation(native_config)
-    return sim.compute_coherent_tl_3d_receiver_grid(
+    run_type = run_type.upper()
+    if run_type == "I":
+        compute_tl = sim.compute_incoherent_tl_3d_receiver_grid
+    elif run_type == "S":
+        compute_tl = sim.compute_semicoherent_tl_3d_receiver_grid
+    elif run_type == "C":
+        compute_tl = sim.compute_coherent_tl_3d_receiver_grid
+    else:
+        raise ValueError("Bellhop3D run_type must be 'C', 'I', or 'S'")
+    return compute_tl(
         theta_grid_deg=np.asarray(theta_grid_deg, dtype=np.float64),
         r_grid=np.asarray(r_grid, dtype=np.float64),
         z_grid=np.asarray(z_grid, dtype=np.float64),
@@ -264,7 +275,7 @@ def run_bellhop3d_benchmark_matrix(
             at_bin_path=case_at_bin_path,
             run_type=case.run_type,
         )
-        native_tl = compute_native_tl_grid_3d(case.config, theta_grid, r_grid, z_grid)
+        native_tl = compute_native_tl_grid_3d(case.config, theta_grid, r_grid, z_grid, run_type=case.run_type)
         metrics = compare_tl_grids_3d(
             at_tl,
             native_tl,
@@ -272,15 +283,17 @@ def run_bellhop3d_benchmark_matrix(
             min_range_m=case.min_range_m,
             active_tl_max_db=case.active_tl_max_db,
         )
-        rows.append(
-            bellhop3d_tl_benchmark_row(
-                case.name,
-                metrics,
-                run_type=case.run_type,
-                min_range_m=case.min_range_m,
-                active_tl_max_db=case.active_tl_max_db,
-            )
+        row = bellhop3d_tl_benchmark_row(
+            case.name,
+            metrics,
+            run_type=case.run_type,
+            min_range_m=case.min_range_m,
+            active_tl_max_db=case.active_tl_max_db,
         )
+        row["benchmark_threshold_source"] = "case" if case.thresholds is not None else (
+            "suite" if thresholds is not None else "none"
+        )
+        rows.append(row)
     if thresholds is None and all(case.thresholds is None for case in cases):
         matrix_rows = tuple(rows)
     elif all(case.thresholds is None for case in cases):

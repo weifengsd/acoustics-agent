@@ -9,17 +9,15 @@ def attenuation_db_per_wavelength_to_beta(attenuation: float) -> float:
 
 
 def complex_sound_speed(c: float, attenuation: float = 0.0) -> complex:
-    """Return AT-style complex sound speed for dB/wavelength attenuation."""
+    """Conjugate AT CRCI for the native exp(-i omega t) convention."""
     beta = attenuation_db_per_wavelength_to_beta(attenuation)
-    return complex(c) / (1.0 + 1j * beta)
+    return complex(c) * (1.0 - 1j * beta)
 
 
 def pekeris_root(z: complex) -> complex:
-    """Complex square-root branch used for acoustic half-space impedances."""
-    root = np.sqrt(complex(z))
-    if root.real < 0.0:
-        root = -root
-    return root
+    """Conjugate AT's PekRoot branch for native exp(-i omega t)."""
+    z = complex(z)
+    return np.sqrt(z) if z.real >= 0.0 else -1j * np.sqrt(-z)
 
 
 def bottom_impedance_complex(
@@ -124,6 +122,11 @@ def top_impedance_complex(
     c_inside: float,
     rho_inside: float,
     reflection_table: np.ndarray | None = None,
+    c_p: float = 0.0,
+    density: float = 1.0,
+    c_s: float = 0.0,
+    attenuation_p: float = 0.0,
+    attenuation_s: float = 0.0,
 ) -> tuple[complex, complex]:
     if bc_type == 0:
         return 1.0 + 0.0j, 0.0 + 0.0j
@@ -134,6 +137,20 @@ def top_impedance_complex(
             return f, -g
     if bc_type == 1 or bc_type == 4:
         return 0.0 + 0.0j, -1.0 + 0.0j
+    if bc_type == 2 or bc_type == 3:
+        f, g = bottom_impedance_complex(
+            k2,
+            omega,
+            bc_type,
+            c_p,
+            density,
+            c_s,
+            attenuation_p,
+            attenuation_s,
+        )
+        # AT's BCImpedance flips the derivative coefficient for a top
+        # halfspace, so its admittance is the negative of the bottom form.
+        return f, -g
     return 1.0 + 0.0j, 0.0 + 0.0j
 
 
@@ -192,6 +209,12 @@ def evaluate_dispersion_media_complex(
     rho_bot_inside: float | None = None,
     top_reflection_table: np.ndarray | None = None,
     bot_reflection_table: np.ndarray | None = None,
+    top_c_p: float = 0.0,
+    top_rho: float = 1.0,
+    top_c_s: float = 0.0,
+    top_attenuation_p: float = 0.0,
+    top_attenuation_s: float = 0.0,
+    media_h=None,
 ) -> complex:
     """Evaluate the complex multi-medium dispersion relation."""
     if c_top_inside is None:
@@ -217,10 +240,19 @@ def evaluate_dispersion_media_complex(
         bot_reflection_table,
     )
     f_top, g_top = top_impedance_complex(
-        k2, omega, top_bc_type, c_top_inside, rho_top_inside, top_reflection_table
+        k2,
+        omega,
+        top_bc_type,
+        c_top_inside,
+        rho_top_inside,
+        top_reflection_table,
+        top_c_p,
+        top_rho,
+        top_c_s,
+        top_attenuation_p,
+        top_attenuation_s,
     )
 
-    h2k2 = h**2 * k2
     for im in range(len(media_start) - 1, -1, -1):
         start = int(media_start[im])
         end = int(media_end[im])
@@ -229,21 +261,25 @@ def evaluate_dispersion_media_complex(
         if end <= start:
             continue
 
+        step=h if media_h is None else float(media_h[im])
+        diagonal=-2.0+(B1[start:end+1]+2.0)*(step/h)**2
+        h2k2=step**2*k2
+
         p1 = -2.0 * g
-        p2 = (B1[end] - h2k2) * g - 2.0 * h * f * rho_medium
+        p2 = (diagonal[-1] - h2k2) * g - 2.0 * step * f * rho_medium
         p0 = p1
 
         for j in range(end - 1, start - 1, -1):
             p0 = p1
             p1 = p2
-            p2 = (h2k2 - B1[j]) * p1 - p0
+            p2 = (h2k2 - diagonal[j-start]) * p1 - p0
 
             if abs(p2) > 1e50:
                 p0 *= 1e-50
                 p1 *= 1e-50
                 p2 *= 1e-50
 
-        f = -(p2 - p0) / (2.0 * h) / rho_medium
+        f = -(p2 - p0) / (2.0 * step) / rho_medium
         g = -p1
 
     return f * g_top - g * f_top
@@ -310,6 +346,26 @@ def top_impedance(bc_type: int) -> tuple[float, float]:
         return 1.0, 0.0
     elif bc_type == 1:  # Rigid
         return 0.0, 1.0
+    return 1.0, 0.0
+
+
+@njit(fastmath=True)
+def top_impedance_halfspace(
+    k2: float,
+    omega: float,
+    bc_type: int,
+    c_p: float,
+    density: float,
+    c_s: float = 0.0,
+) -> tuple[float, float]:
+    """Return AT's top-boundary impedance, including halfspace sign."""
+    if bc_type == 0:
+        return 1.0, 0.0
+    if bc_type == 1:
+        return 0.0, 1.0
+    if bc_type == 2 or bc_type == 3:
+        f, g = bottom_impedance(k2, omega, bc_type, c_p, density, c_s)
+        return f, -g
     return 1.0, 0.0
 
 @njit(fastmath=True)
@@ -410,7 +466,11 @@ def evaluate_dispersion_media(
     k2: float, h: float, B1: np.ndarray,
     omega: float, bot_bc_type: int, bot_c_p: float, bot_rho: float, top_bc_type: int,
     media_start: np.ndarray, media_end: np.ndarray, media_rho: np.ndarray,
-    bot_c_s: float = 0.0
+    bot_c_s: float = 0.0,
+    top_c_p: float = 0.0,
+    top_rho: float = 1.0,
+    top_c_s: float = 0.0,
+    media_h=None,
 ) -> tuple[float, int]:
     """
     Evaluate the dispersion function through multiple acoustic media.
@@ -420,11 +480,12 @@ def evaluate_dispersion_media(
     upward across interfaces.
     """
     f_bot, g_bot = bottom_impedance(k2, omega, bot_bc_type, bot_c_p, bot_rho, bot_c_s)
-    f_top, g_top = top_impedance(top_bc_type)
+    f_top, g_top = top_impedance_halfspace(
+        k2, omega, top_bc_type, top_c_p, top_rho, top_c_s
+    )
 
     f = f_bot
     g = g_bot
-    h2k2 = h**2 * k2
     mode_count = 0
     if bot_bc_type == 3 and g > 0.0:
         mode_count += 1
@@ -437,14 +498,18 @@ def evaluate_dispersion_media(
         if end <= start:
             continue
 
+        step=h if media_h is None else media_h[im]
+        scale=(step/h)**2
+        h2k2=step**2*k2
+
         p1 = -2.0 * g
-        p2 = (B1[end] - h2k2) * g - 2.0 * h * f * rho_medium
+        p2 = (-2.0+(B1[end]+2.0)*scale - h2k2) * g - 2.0 * step * f * rho_medium
         p0 = p1
 
         for j in range(end - 1, start - 1, -1):
             p0 = p1
             p1 = p2
-            p2 = (h2k2 - B1[j]) * p1 - p0
+            p2 = (h2k2+2.0-(B1[j]+2.0)*scale) * p1 - p0
 
             if p0 * p1 <= 0.0 and p0 != 0.0:
                 mode_count += 1
@@ -454,7 +519,7 @@ def evaluate_dispersion_media(
                 p1 *= 1e-10
                 p2 *= 1e-10
 
-        f = -(p2 - p0) / (2.0 * h) / rho_medium
+        f = -(p2 - p0) / (2.0 * step) / rho_medium
         g = -p1
 
     delta = f * g_top - g * f_top

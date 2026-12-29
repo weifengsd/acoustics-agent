@@ -108,15 +108,18 @@ def bisection_search_roots_media(
     omega: float, bot_bc_type: int, bot_c_p: float, bot_rho: float, top_bc_type: int,
     media_start: np.ndarray, media_end: np.ndarray, media_rho: np.ndarray,
     bot_c_s: float = 0.0,
-    tol: float = 1e-8, max_iter: int = 100
+    top_c_p: float = 0.0,
+    top_rho: float = 1.0,
+    top_c_s: float = 0.0,
+    tol: float = 1e-8, max_iter: int = 100, media_h=None,
 ) -> np.ndarray:
     _, modes_min = evaluate_dispersion_media(
         k2_min, h, B1, omega, bot_bc_type, bot_c_p, bot_rho, top_bc_type,
-        media_start, media_end, media_rho, bot_c_s
+        media_start, media_end, media_rho, bot_c_s, top_c_p, top_rho, top_c_s, media_h
     )
     _, modes_max = evaluate_dispersion_media(
         k2_max, h, B1, omega, bot_bc_type, bot_c_p, bot_rho, top_bc_type,
-        media_start, media_end, media_rho, bot_c_s
+        media_start, media_end, media_rho, bot_c_s, top_c_p, top_rho, top_c_s, media_h
     )
 
     M = modes_min - modes_max
@@ -137,7 +140,7 @@ def bisection_search_roots_media(
 
             _, count_mid = evaluate_dispersion_media(
                 mid, h, B1, omega, bot_bc_type, bot_c_p, bot_rho, top_bc_type,
-                media_start, media_end, media_rho, bot_c_s
+                media_start, media_end, media_rho, bot_c_s, top_c_p, top_rho, top_c_s, media_h
             )
 
             if count_mid >= target_mode_count_lower:
@@ -157,7 +160,10 @@ def secant_search_roots_media(
     omega: float, bot_bc_type: int, bot_c_p: float, bot_rho: float, top_bc_type: int,
     media_start: np.ndarray, media_end: np.ndarray, media_rho: np.ndarray,
     bot_c_s: float = 0.0,
-    tol: float = 1e-10, max_iter: int = 20
+    top_c_p: float = 0.0,
+    top_rho: float = 1.0,
+    top_c_s: float = 0.0,
+    tol: float = 1e-10, max_iter: int = 20, media_h=None,
 ) -> np.ndarray:
     M = len(initial_guesses)
     roots = np.copy(initial_guesses)
@@ -166,13 +172,13 @@ def secant_search_roots_media(
         k2_0 = roots[m]
         d0, _ = evaluate_dispersion_media(
             k2_0, h, B1, omega, bot_bc_type, bot_c_p, bot_rho, top_bc_type,
-            media_start, media_end, media_rho, bot_c_s
+            media_start, media_end, media_rho, bot_c_s, top_c_p, top_rho, top_c_s, media_h
         )
 
         k2_1 = k2_0 * 1.0001 if k2_0 != 0 else 1e-6
         d1, _ = evaluate_dispersion_media(
             k2_1, h, B1, omega, bot_bc_type, bot_c_p, bot_rho, top_bc_type,
-            media_start, media_end, media_rho, bot_c_s
+            media_start, media_end, media_rho, bot_c_s, top_c_p, top_rho, top_c_s, media_h
         )
 
         for _ in range(max_iter):
@@ -187,7 +193,7 @@ def secant_search_roots_media(
 
             d2, _ = evaluate_dispersion_media(
                 k2_2, h, B1, omega, bot_bc_type, bot_c_p, bot_rho, top_bc_type,
-                media_start, media_end, media_rho, bot_c_s
+                media_start, media_end, media_rho, bot_c_s, top_c_p, top_rho, top_c_s, media_h
             )
 
             k2_0 = k2_1
@@ -222,7 +228,8 @@ def neville_extrapolation(k2_sequences: list[np.ndarray], mesh_multipliers: list
             # Fallback to the finest grid if mode mismatch occurs
             return k2_sequences[-1]
             
-    T = np.zeros((N_sets, N_sets, M))
+    dtype = np.result_type(*[np.asarray(seq).dtype for seq in k2_sequences], np.float64)
+    T = np.zeros((N_sets, N_sets, M), dtype=dtype)
     for i in range(N_sets):
         T[i, 0, :] = k2_sequences[i]
         
@@ -258,8 +265,14 @@ def secant_search_roots_media_complex(
     rho_bot_inside: float | None = None,
     top_reflection_table: np.ndarray | None = None,
     bot_reflection_table: np.ndarray | None = None,
+    top_c_p: float = 0.0,
+    top_rho: float = 1.0,
+    top_c_s: float = 0.0,
+    top_attenuation_p: float = 0.0,
+    top_attenuation_s: float = 0.0,
     tol: float = 1e-10,
     max_iter: int = 50,
+    media_h=None,
 ) -> np.ndarray:
     """
     Refine known mode eigenvalues in the complex k^2 plane.
@@ -300,6 +313,12 @@ def secant_search_roots_media_complex(
             rho_bot_inside,
             top_reflection_table,
             bot_reflection_table,
+            top_c_p,
+            top_rho,
+            top_c_s,
+            top_attenuation_p,
+            top_attenuation_s,
+            media_h,
         )
 
         for _ in range(max_iter):
@@ -324,6 +343,12 @@ def secant_search_roots_media_complex(
                 rho_bot_inside,
                 top_reflection_table,
                 bot_reflection_table,
+                top_c_p,
+                top_rho,
+                top_c_s,
+                top_attenuation_p,
+                top_attenuation_s,
+                media_h,
             )
             denominator = f1 - f0
             if abs(denominator) < 1e-30:

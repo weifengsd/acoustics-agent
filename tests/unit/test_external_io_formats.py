@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 import struct
+from copy import deepcopy
 from pathlib import Path
 
 from pyacoustics.solvers.external_io import (
@@ -22,6 +23,8 @@ from pyacoustics.solvers.external_io import (
     read_at_bty,
     read_at_irc,
     read_at_mod,
+    read_at_mod_frequency_sets,
+    read_at_mod_profiles,
     read_at_mod_metadata,
     read_at_mod_wavenumbers,
     read_at_field_flp,
@@ -32,6 +35,7 @@ from pyacoustics.solvers.external_io import (
     read_at_ram_in_summary,
     read_at_ray,
     read_at_shd_full,
+    read_at_ssp3d,
     read_at_reflection_table,
     read_at_source_beam_pattern,
     read_at_trc,
@@ -137,6 +141,36 @@ def test_read_at_prt_extracts_warnings_and_errors(tmp_path):
     assert log.fatal_error_count == 1
     assert not log.completed_without_errors
     assert "Normal progress line" in log.text
+
+
+def test_read_at_prt_extracts_real_bellhop_metadata():
+    prt_path = Path(__file__).resolve().parents[1] / "Munk" / "munk_bellhop.prt"
+
+    log = read_at_prt(prt_path)
+
+    assert log.program == "BELLHOP/BELLHOP3D"
+    assert log.case_title.startswith("BELLHOP- Munk profile")
+    assert np.isclose(log.frequency_hz, 50.0)
+    assert log.nmedia == 1
+    assert np.isclose(log.bottom_depth_m, 5000.0)
+    assert log.source_depth_count == 1
+    assert log.receiver_depth_count == 501
+    assert log.receiver_range_count == 1001
+    assert log.beam_count == 1000
+    assert np.isclose(log.receiver_depth_min_m, 0.0)
+    assert np.isclose(log.receiver_depth_max_m, 5000.0)
+    assert np.isclose(log.receiver_range_min_km, 0.0)
+    assert np.isclose(log.receiver_range_max_km, 100.0)
+    assert np.isclose(log.beam_angle_min_deg, -20.3)
+    assert np.isclose(log.beam_angle_max_deg, 20.3)
+    assert np.isclose(log.step_length_m, 50.0)
+    assert np.isclose(log.box_depth_m, 5500.0)
+    assert np.isclose(log.box_range_km, 101.0)
+    assert np.isclose(log.cpu_time_s, 0.545)
+    assert log.run_type_description == "Coherent TL calculation"
+    assert log.beam_description == "Geometric hat beams in Cartesian coordinates"
+    assert log.source_description == "Point source (cylindrical coordinates)"
+    assert log.receiver_grid_description == "Rectilinear receiver grid: Receivers at Rr( : ) x Rz( : )"
 
 
 def test_read_at_env_summary_detects_bellhop_kraken_and_bellhop3d(tmp_path):
@@ -879,6 +913,7 @@ def test_generate_at_kraken_env_preserves_density_and_shear_fields(tmp_path):
     [
         ("c-linear", "'CVW'"),
         ("n2-linear", "'NVW'"),
+        ("pchip", "'PVW'"),
         ("spline", "'SVW'"),
     ],
 )
@@ -905,6 +940,103 @@ def test_generate_at_kraken_env_maps_ssp_interpolation_option(tmp_path, ssp_type
     generate_at_kraken_env(config, env_path)
 
     assert env_path.read_text().splitlines()[3] == expected_option
+
+
+def test_generate_at_kraken_env_writes_broadband_frequency_vector(tmp_path):
+    config = SimulationConfig(
+        project="kraken broadband env",
+        frequency=50.0,
+        environment=EnvironmentModel(
+            ssp=SSPModel(
+                type="c-linear",
+                data=[SSPLayer(depth=0.0, c=1500.0), SSPLayer(depth=100.0, c=1500.0)],
+            ),
+            surface=BoundaryCondition(type="vacuum"),
+            bottom=BoundaryCondition(type="rigid", depth=100.0),
+        ),
+        geometry=GeometryModel(
+            source=SourceModel(depths=[50.0]),
+            receivers=ReceiverModel(ranges=[1000.0], depths=[50.0]),
+        ),
+        solver=KrakenConfig(frequencies_hz=[40.0, 60.0, 90.0]),
+    )
+    env_path = tmp_path / "broadband.env"
+
+    generate_at_kraken_env(config, env_path)
+
+    lines = env_path.read_text().splitlines()
+    assert lines[1] == "40.0"
+    assert lines[3] == "'CVW  B'"
+    assert lines[-2] == "3"
+    assert lines[-1] == "40 60 90 /"
+
+
+def test_generate_at_kraken_env_writes_sequential_adiabatic_profiles(tmp_path):
+    environment = EnvironmentModel(
+        ssp=SSPModel(type="c-linear", data=[SSPLayer(0.0, 1500.0), SSPLayer(100.0, 1500.0)]),
+        surface=BoundaryCondition(type="vacuum"),
+        bottom=BoundaryCondition(type="rigid", depth=100.0),
+    )
+    second_environment = deepcopy(environment)
+    second_environment.ssp.data[0].c = 1510.0
+    second_environment.ssp.data[1].c = 1510.0
+    config = SimulationConfig(
+        project="adiabatic profiles",
+        frequency=50.0,
+        environment=environment,
+        geometry=GeometryModel(
+            source=SourceModel(depths=[50.0]),
+            receivers=ReceiverModel(ranges=[100.0, 10000.0], depths=[50.0]),
+        ),
+        solver=KrakenConfig(
+            field_option="RA",
+            field_profile_ranges_km=[0.0, 5.0],
+            field_profile_environments=[environment, second_environment],
+        ),
+    )
+    env_path = tmp_path / "adiabatic.env"
+
+    generate_at_kraken_env(config, env_path)
+
+    text = env_path.read_text()
+    assert text.count("'adiabatic profiles profile") == 2
+    assert text.count("\n1\n'CVW'\n") == 2
+    assert "  0.0 1510.0" in text
+
+
+def test_generate_at_kraken_env_writes_acoustic_surface_halfspace_before_mesh(tmp_path):
+    config = SimulationConfig(
+        project="kraken acoustic surface export",
+        frequency=100.0,
+        environment=EnvironmentModel(
+            ssp=SSPModel(
+                type="c-linear",
+                data=[SSPLayer(depth=0.0, c=1500.0), SSPLayer(depth=100.0, c=1500.0)],
+            ),
+            surface=BoundaryCondition(
+                type="acousto-elastic",
+                depth=0.0,
+                c_p=1400.0,
+                density=1.2,
+                attenuation_p=0.1,
+                attenuation_s=0.02,
+            ),
+            bottom=BoundaryCondition(type="rigid", depth=100.0),
+        ),
+        geometry=GeometryModel(
+            source=SourceModel(depths=[50.0]),
+            receivers=ReceiverModel(ranges=[100.0, 1000.0], depths=[20.0, 80.0]),
+        ),
+        solver=KrakenConfig(n_mesh_points=400, phase_speed_limits=(1200.0, 1700.0)),
+    )
+    env_path = tmp_path / "surface.env"
+
+    generate_at_kraken_env(config, env_path)
+
+    lines = env_path.read_text().splitlines()
+    assert lines[3] == "'CAW'"
+    assert lines[4] == "0.0 1400.0 0.0 1.2 0.1 0.02 /"
+    assert lines[5] == "400 0.0 100.0"
 
 
 def test_generate_at_kraken_env_writes_mesh_count_and_rmax(tmp_path):
@@ -1200,6 +1332,41 @@ def test_generate_at_field_flp_uses_configured_field_option(tmp_path):
 
     assert flp_path.read_text().splitlines()[1] == "'RC'"
     assert read_at_field_flp(flp_path).option == "RC"
+
+
+def test_generate_at_exports_source_beam_pattern_and_enables_at_options(tmp_path):
+    environment = EnvironmentModel(
+        ssp=SSPModel(type="c-linear", data=[SSPLayer(0.0, 1500.0), SSPLayer(100.0, 1500.0)]),
+        surface=BoundaryCondition(type="vacuum"),
+        bottom=BoundaryCondition(type="rigid", depth=100.0),
+    )
+    geometry = GeometryModel(
+        source=SourceModel(depths=[50.0], beam_pattern=[(-20.0, -12.0), (20.0, 0.0)]),
+        receivers=ReceiverModel(ranges=[100.0, 5000.0], depths=[0.0, 100.0]),
+    )
+    bellhop = SimulationConfig(
+        project="source pattern", frequency=50.0, environment=environment, geometry=geometry,
+        solver=BellhopConfig(angles=(-20.0, 20.0), num_beams=11),
+    )
+    bellhop_path = tmp_path / "source_pattern.env"
+    generate_at_bellhop_env(bellhop, bellhop_path, run_type="C")
+
+    run_line = next(line for line in bellhop_path.read_text().splitlines() if line.startswith("'C "))
+    assert run_line[3] == "*"
+    pattern = read_at_source_beam_pattern(bellhop_path.with_suffix(".sbp"))
+    np.testing.assert_allclose(pattern.angles_deg, [-20.0, 20.0])
+    np.testing.assert_allclose(pattern.levels_db, [-12.0, 0.0])
+
+    kraken = SimulationConfig(
+        project="source pattern", frequency=50.0, environment=environment, geometry=geometry,
+        solver=KrakenConfig(field_option="RA"),
+    )
+    flp_path = tmp_path / "source_pattern.flp"
+    from pyacoustics.solvers.external_io import generate_at_field_flp
+
+    generate_at_field_flp(kraken, flp_path)
+    assert flp_path.read_text().splitlines()[1] == "'RA*'"
+    assert flp_path.with_suffix(".sbp").exists()
 
 
 def test_generate_at_field_flp_uses_configured_receiver_range_offsets(tmp_path):
@@ -1701,7 +1868,10 @@ def test_write_at_mod_metadata_roundtrip(tmp_path):
 
 def test_write_at_mod_metadata_preserves_complex_halfspaces_and_multifrequency(tmp_path):
     z_bins = np.array([0.0, 20.0, 40.0, 60.0], dtype=np.float32)
-    modes = np.ones((3, 4), dtype=np.complex64)
+    modes = [
+        np.ones((3, 4), dtype=np.complex64),
+        np.full((2, 4), 2.0 + 0.5j, dtype=np.complex64),
+    ]
     metadata = {
         "freq_vec": [25.0, 50.0],
         "media": [
@@ -1723,7 +1893,10 @@ def test_write_at_mod_metadata_preserves_complex_halfspaces_and_multifrequency(t
             "depth": 60.0,
         },
     }
-    wavenumbers = np.array([0.15 + 0.001j, 0.12 + 0.002j, 0.1 + 0.003j], dtype=np.complex64)
+    wavenumbers = [
+        np.array([0.15 + 0.001j, 0.12 + 0.002j, 0.1 + 0.003j], dtype=np.complex64),
+        np.array([0.20 + 0.004j, 0.18 + 0.005j], dtype=np.complex64),
+    ]
     mod_path = tmp_path / "native_complex_metadata.mod"
 
     write_at_mod(mod_path, modes, z_bins, wavenumbers=wavenumbers, metadata=metadata)
@@ -1744,7 +1917,53 @@ def test_write_at_mod_metadata_preserves_complex_halfspaces_and_multifrequency(t
     np.testing.assert_allclose(parsed["bottom"]["c_s"], 600.0 + 0.125j)
     np.testing.assert_allclose(parsed["bottom"]["rho"], 2.2)
     np.testing.assert_allclose(parsed["bottom"]["depth"], 60.0)
-    np.testing.assert_allclose(read_at_mod_wavenumbers(mod_path), wavenumbers)
+    np.testing.assert_allclose(read_at_mod_wavenumbers(mod_path), wavenumbers[0])
+    mode_sets = read_at_mod_frequency_sets(mod_path)
+    assert len(mode_sets) == 2
+    assert mode_sets[0].frequency_hz == pytest.approx(25.0)
+    assert mode_sets[1].frequency_hz == pytest.approx(50.0)
+    np.testing.assert_allclose(mode_sets[0].modes, modes[0])
+    np.testing.assert_allclose(mode_sets[1].modes, modes[1])
+    np.testing.assert_allclose(mode_sets[1].wavenumbers_1pm, wavenumbers[1])
+
+
+def test_read_at_mod_profiles_reads_sequential_adiabatic_headers(tmp_path):
+    z_bins = np.array([0.0, 25.0, 50.0], dtype=np.float32)
+    first_modes = np.array([[1.0 + 0.0j, 0.5 + 0.1j, 0.0 + 0.0j]], dtype=np.complex64)
+    second_modes = np.array([[0.8 + 0.0j, 0.4 + 0.2j, 0.0 + 0.0j]], dtype=np.complex64)
+    first_wavenumbers = np.array([0.20 + 0.001j], dtype=np.complex64)
+    second_wavenumbers = np.array([0.19 + 0.002j], dtype=np.complex64)
+    first_path = tmp_path / "first.mod"
+    second_path = tmp_path / "second.mod"
+    combined_path = tmp_path / "adiabatic.mod"
+
+    write_at_mod(
+        first_path,
+        first_modes,
+        z_bins,
+        title="first profile",
+        wavenumbers=first_wavenumbers,
+        metadata={"frequency": 50.0},
+    )
+    write_at_mod(
+        second_path,
+        second_modes,
+        z_bins,
+        title="second profile",
+        wavenumbers=second_wavenumbers,
+        metadata={"frequency": 50.0},
+    )
+    combined_path.write_bytes(first_path.read_bytes() + second_path.read_bytes())
+
+    profiles = read_at_mod_profiles(combined_path)
+
+    assert len(profiles) == 2
+    assert len(profiles[0]) == len(profiles[1]) == 1
+    np.testing.assert_allclose(profiles[0][0].modes, first_modes)
+    np.testing.assert_allclose(profiles[0][0].wavenumbers_1pm, first_wavenumbers)
+    np.testing.assert_allclose(profiles[1][0].modes, second_modes)
+    np.testing.assert_allclose(profiles[1][0].wavenumbers_1pm, second_wavenumbers)
+    np.testing.assert_allclose(read_at_mod_frequency_sets(combined_path)[0].modes, first_modes)
 
 
 def test_write_at_shd_roundtrip(tmp_path):
@@ -2143,6 +2362,29 @@ def test_write_at_shd_tl_plot_type_uses_compressed_source_xy_header(tmp_path):
         assert struct.unpack("<7idd", read_rec(3)[:44])[:7] == (1, 1, 3, 4, 1, 1, 2)
         np.testing.assert_allclose(np.frombuffer(read_rec(6)[:16], dtype="<f8"), [100.0, 300.0])
         np.testing.assert_allclose(np.frombuffer(read_rec(7)[:16], dtype="<f8"), [0.0, 150.0])
+
+
+def test_read_at_shd_full_preserves_real_bellhop3d_grid():
+    shd_path = Path(__file__).resolve().parents[1] / "Bellhop3DTests" / "scratch" / "temp_plot.shd"
+
+    shade = read_at_shd_full(shd_path)
+    parsed_pressure, parsed_depths, parsed_ranges = read_at_shd(shd_path)
+
+    assert shade.title == "BELLHOP3D- Munk 3D Slanted Terrain Coherent TL"
+    assert np.isclose(shade.frequency_hz, 50.0)
+    assert shade.pressure.shape == (1, 1, 100, 100)
+    assert np.iscomplexobj(shade.pressure)
+    np.testing.assert_allclose(shade.bearings_deg, [0.0])
+    np.testing.assert_allclose(shade.source_x_m, [0.0])
+    np.testing.assert_allclose(shade.source_y_m, [0.0])
+    np.testing.assert_allclose(shade.source_depths_m, [1000.0])
+    np.testing.assert_allclose(shade.receiver_depths_m[[0, -1]], [0.0, 5000.0])
+    np.testing.assert_allclose(shade.receiver_ranges_m[[0, -1]], [0.0, 10000.0])
+    assert np.isfinite(np.abs(shade.pressure)).all()
+    assert np.max(np.abs(shade.pressure)) > 0.0
+    np.testing.assert_allclose(parsed_pressure, shade.pressure[0, 0])
+    np.testing.assert_allclose(parsed_depths, shade.receiver_depths_m)
+    np.testing.assert_allclose(parsed_ranges, shade.receiver_ranges_m)
 
 
 def test_write_at_shd_rejects_shape_mismatch(tmp_path):
@@ -2677,6 +2919,54 @@ def test_generate_at_bellhop_env_writes_configured_beam_type(tmp_path, beam_type
     assert run_type_line in env_path.read_text().splitlines()
 
 
+@pytest.mark.parametrize(
+    ("beam_type", "run_type_line"),
+    [
+        ("cerveny_cartesian", "'CC     '"),
+        ("cerveny_ray_centered", "'CR     '"),
+    ],
+)
+def test_generate_at_bellhop_env_writes_cerveny_beam_controls(tmp_path, beam_type, run_type_line):
+    config = SimulationConfig(
+        project="Bellhop Cerveny beam export",
+        frequency=100.0,
+        environment=EnvironmentModel(
+            ssp=SSPModel(
+                type="c-linear",
+                data=[SSPLayer(depth=0.0, c=1500.0), SSPLayer(depth=100.0, c=1500.0)],
+            ),
+            surface=BoundaryCondition(type="vacuum", depth=0.0),
+            bottom=BoundaryCondition(type="rigid", depth=100.0),
+        ),
+        geometry=GeometryModel(
+            source=SourceModel(depths=[50.0]),
+            receivers=ReceiverModel(ranges=[1000.0], depths=[50.0]),
+        ),
+        solver=BellhopConfig(
+            type="bellhop",
+            angles=(-10.0, 10.0),
+            num_beams=21,
+            step_size=5.0,
+            beam_type=beam_type,
+            cerveny_width="F",
+            cerveny_curvature="D",
+            cerveny_epsilon_multiplier=1.25,
+            cerveny_loop_range_km=12.5,
+            cerveny_num_images=3,
+            cerveny_beam_window=7,
+            cerveny_component="V",
+        ),
+    )
+
+    env_path = tmp_path / "cerveny.env"
+    generate_at_bellhop_env(config, env_path, run_type="C")
+
+    lines = env_path.read_text().splitlines()
+    assert run_type_line in lines
+    assert "'FD' 1.25 12.5" in lines
+    assert "3 7 'V'" in lines
+
+
 def test_generate_at_bellhop_env_combines_run_type_flags(tmp_path):
     config = SimulationConfig(
         project="Bellhop combined run type export",
@@ -2842,6 +3132,39 @@ def test_generate_at_bellhop_env_writes_bottom_roughness(tmp_path):
     assert "'A' 0.25" in env_path.read_text().splitlines()
 
 
+def test_generate_at_bellhop_env_writes_attenuation_unit_and_francois_garrison_parameters(tmp_path):
+    config = SimulationConfig(
+        project="Bellhop Francois-Garrison export",
+        frequency=1000.0,
+        environment=EnvironmentModel(
+            ssp=SSPModel(
+                type="c-linear",
+                data=[SSPLayer(depth=0.0, c=1500.0), SSPLayer(depth=100.0, c=1500.0)],
+            ),
+            surface=BoundaryCondition(type="vacuum", depth=0.0),
+            bottom=BoundaryCondition(type="rigid", depth=100.0),
+            attenuation_units="M",
+            absorption_model="francois-garrison",
+            absorption_temperature_c=15.0,
+            absorption_salinity_psu=34.0,
+            absorption_ph=8.1,
+            absorption_depth_m=50.0,
+        ),
+        geometry=GeometryModel(
+            source=SourceModel(depths=[50.0]),
+            receivers=ReceiverModel(ranges=[1000.0], depths=[50.0]),
+        ),
+        solver=BellhopConfig(type="bellhop", angles=(-10.0, 10.0), num_beams=21, step_size=5.0),
+    )
+    env_path = tmp_path / "francois.env"
+
+    generate_at_bellhop_env(config, env_path)
+
+    lines = env_path.read_text().splitlines()
+    assert lines[3] == "'CVMF'"
+    assert lines[4] == "15.0 34.0 8.1 50.0"
+
+
 def test_generate_at_bellhop_env_writes_rigid_bottom_option_without_halfspace(tmp_path):
     config = SimulationConfig(
         project="Bellhop rigid bottom export",
@@ -2868,6 +3191,40 @@ def test_generate_at_bellhop_env_writes_rigid_bottom_option_without_halfspace(tm
     bottom_idx = lines.index("'R' 0.0")
     assert lines[bottom_idx + 1] == "1"
     assert "100.0 1600.0 0.0 1.8 0.5 0.0 /" not in lines
+
+
+def test_generate_at_bellhop_env_writes_grain_size_halfspace(tmp_path):
+    config = SimulationConfig(
+        project="Bellhop 2D grain-size export",
+        frequency=100.0,
+        environment=EnvironmentModel(
+            ssp=SSPModel(
+                type="c-linear",
+                data=[SSPLayer(depth=0.0, c=1500.0), SSPLayer(depth=100.0, c=1500.0)],
+            ),
+            surface=BoundaryCondition(type="vacuum", depth=0.0),
+            bottom=BoundaryCondition(type="grain-size", depth=100.0, grain_size_phi=3.0),
+        ),
+        geometry=GeometryModel(
+            source=SourceModel(depths=[50.0]),
+            receivers=ReceiverModel(ranges=[1000.0], depths=[50.0]),
+        ),
+        solver=BellhopConfig(type="bellhop", angles=(-10.0, 10.0), num_beams=21, step_size=5.0),
+    )
+
+    env_path = tmp_path / "grain.env"
+    generate_at_bellhop_env(config, env_path, run_type="R")
+    lines = env_path.read_text().splitlines()
+    bottom_idx = lines.index("'G' 0.0")
+    assert lines[bottom_idx + 1] == "100.0 3.0 /"
+
+    config.environment.bottom.grain_size_phi = None
+    with pytest.raises(ValueError, match="requires grain_size_phi"):
+        generate_at_bellhop_env(config, env_path, run_type="R")
+
+    config.environment.bottom.grain_size_phi = 10.0
+    with pytest.raises(ValueError):
+        generate_at_bellhop_env(config, env_path, run_type="R")
 
 
 def test_generate_at_bellhop_env_writes_vacuum_bottom_option_without_halfspace(tmp_path):
@@ -2969,18 +3326,18 @@ def test_generate_at_bellhop3d_env_writes_source_xy_and_bearings(tmp_path):
             azimuth_angles=(0.0, 90.0),
             num_elevation_beams=20,
             num_azimuth_beams=24,
+            receiver_bearings=[0.0, 45.0, 90.0],
             step_size=10.0,
-            box_x=10.0,
-            box_y=10.0,
+            box_x=10000.0,
+            box_y=10000.0,
             box_z=5500.0,
         ),
     )
-    config.solver.receiver_bearings = [0.0, 45.0, 90.0]
-
     env_path = tmp_path / "bellhop3d.env"
     generate_at_bellhop3d_env(config, env_path, run_type="C")
 
     lines = env_path.read_text().splitlines()
+    assert lines[3] == "'CVW'"
     assert lines[9] == "2"
     assert lines[10] == "0.0 0.25 /"
     assert lines[11] == "2"
@@ -2993,6 +3350,159 @@ def test_generate_at_bellhop3d_env_writes_source_xy_and_bearings(tmp_path):
     assert lines[22] == "20"
     assert lines[24] == "24"
     assert lines[26] == "10.0 10.0 10.0 5500.0"
+
+    config.environment.attenuation_units = "M"
+    meter_path = tmp_path / "bellhop3d_meter.env"
+    generate_at_bellhop3d_env(config, meter_path, run_type="C")
+    assert meter_path.read_text().splitlines()[3] == "'CVM'"
+
+    config.geometry.source.beam_pattern = [(-20.0, -6.0), (20.0, 0.0)]
+    pattern_path = tmp_path / "bellhop3d_pattern.env"
+    generate_at_bellhop3d_env(config, pattern_path, run_type="C")
+    pattern_lines = pattern_path.read_text().splitlines()
+    assert pattern_lines[21] == "'CB*  3'"
+    pattern = read_at_source_beam_pattern(pattern_path.with_suffix(".sbp"))
+    np.testing.assert_allclose(pattern.levels_db, [-6.0, 0.0])
+
+
+def test_generate_at_bellhop3d_env_writes_surface_altimetry_grid(tmp_path):
+    config = SimulationConfig(
+        project="bellhop3d surface grid",
+        frequency=50.0,
+        environment=EnvironmentModel(
+            ssp=SSPModel(type="c-linear", data=[SSPLayer(0.0, 1500.0), SSPLayer(200.0, 1500.0)]),
+            surface=BoundaryCondition(
+                type="vacuum",
+                depth=0.0,
+                altimetry_3d=Bathymetry3DModel(
+                    x=[0.0, 1000.0], y=[-500.0, 500.0], z=[[0.0, 10.0], [0.0, 10.0]],
+                ),
+            ),
+            bottom=BoundaryCondition(type="rigid", depth=200.0),
+        ),
+        geometry=GeometryModel(
+            source=SourceModel(depths=[100.0]),
+            receivers=ReceiverModel(ranges=[100.0, 1000.0], depths=[100.0]),
+        ),
+        solver=Bellhop3DConfig(
+            elevation_angles=(-20.0, 20.0), azimuth_angles=(0.0, 0.0),
+            num_elevation_beams=11, num_azimuth_beams=1, box_x=1200.0, box_y=600.0,
+        ),
+    )
+    env_path = tmp_path / "surface_grid.env"
+    generate_at_bellhop3d_env(config, env_path)
+
+    lines = env_path.read_text().splitlines()
+    assert lines[3] == "'CVW *'"
+    grid = read_at_bathymetry_3d(env_path.with_suffix(".ati"))
+    np.testing.assert_allclose(grid.x_m, [0.0, 1000.0])
+    np.testing.assert_allclose(grid.y_m, [-500.0, 500.0])
+    np.testing.assert_allclose(grid.z_m, [[0.0, 10.0], [0.0, 10.0]])
+
+
+@pytest.mark.parametrize(
+    ("ssp_type", "expected_option"),
+    [
+        ("c-linear", "C"),
+        ("spline", "S"),
+        ("pchip", "P"),
+        ("n2-linear", "N"),
+        ("analytic", "A"),
+    ],
+)
+def test_generate_at_bellhop_env_preserves_1d_ssp_option(tmp_path, ssp_type, expected_option):
+    config = SimulationConfig(
+        project="bellhop SSP option",
+        frequency=100.0,
+        environment=EnvironmentModel(
+            ssp=SSPModel(
+                type=ssp_type,
+                data=[SSPLayer(depth=0.0, c=1500.0), SSPLayer(depth=100.0, c=1510.0)],
+            ),
+            surface=BoundaryCondition(type="vacuum", depth=0.0),
+            bottom=BoundaryCondition(type="vacuum", depth=100.0),
+        ),
+        geometry=GeometryModel(
+            source=SourceModel(depths=[50.0]),
+            receivers=ReceiverModel(ranges=[1000.0], depths=[50.0]),
+        ),
+        solver=BellhopConfig(angles=(-10.0, 10.0), num_beams=21, step_size=5.0),
+    )
+
+    env_path = tmp_path / f"{ssp_type}.env"
+    generate_at_bellhop_env(config, env_path, run_type="R")
+
+    assert env_path.read_text().splitlines()[3].startswith(f"'{expected_option}VW")
+
+
+def test_generate_at_bellhop_env_omits_discrete_ssp_rows_for_analytic_profile(tmp_path):
+    config = SimulationConfig(
+        project="bellhop analytic SSP",
+        frequency=100.0,
+        environment=EnvironmentModel(
+            ssp=SSPModel(
+                type="analytic",
+                data=[SSPLayer(depth=0.0, c=1400.0), SSPLayer(depth=5000.0, c=1600.0)],
+            ),
+            surface=BoundaryCondition(type="vacuum", depth=0.0),
+            bottom=BoundaryCondition(type="rigid", depth=5000.0),
+        ),
+        geometry=GeometryModel(
+            source=SourceModel(depths=[1000.0]),
+            receivers=ReceiverModel(ranges=[10000.0], depths=[1000.0]),
+        ),
+        solver=BellhopConfig(angles=(-10.0, 10.0), num_beams=21, step_size=10.0),
+    )
+
+    env_path = tmp_path / "analytic.env"
+    generate_at_bellhop_env(config, env_path, run_type="R")
+
+    lines = env_path.read_text().splitlines()
+    assert lines[3] == "'AVW '"
+    assert lines[4] == "2 0.0 5000.0"
+    assert lines[5] == "'R' 0.0"
+
+
+def test_generate_at_bellhop3d_env_writes_hexahedral_ssp_round_trip(tmp_path):
+    x = [0.0, 1000.0]
+    y = [0.0, 2000.0]
+    z = [0.0, 100.0, 500.0]
+    c = np.arange(12, dtype=np.float64).reshape(2, 2, 3) + 1480.0
+    config = SimulationConfig(
+        project="bellhop3d H SSP",
+        frequency=100.0,
+        environment=EnvironmentModel(
+            ssp=SSPModel(
+                type="hexahedral-3d",
+                data=[SSPLayer(depth=0.0, c=1480.0), SSPLayer(depth=500.0, c=1491.0)],
+                x=x,
+                y=y,
+                z=z,
+                c=c.tolist(),
+            ),
+            surface=BoundaryCondition(type="vacuum", depth=0.0),
+            bottom=BoundaryCondition(type="vacuum", depth=500.0),
+        ),
+        geometry=GeometryModel(
+            source=SourceModel(depths=[50.0]),
+            receivers=ReceiverModel(ranges=[1000.0], depths=[100.0]),
+        ),
+        solver=Bellhop3DConfig(
+            elevation_angles=(-10.0, 10.0),
+            azimuth_angles=(0.0, 30.0),
+            receiver_bearings=[0.0, 30.0],
+        ),
+    )
+
+    env_path = tmp_path / "hexahedral.env"
+    generate_at_bellhop3d_env(config, env_path, run_type="C")
+    x_read, y_read, z_read, c_read = read_at_ssp3d(env_path.with_suffix(".ssp"))
+
+    assert env_path.read_text().splitlines()[3].startswith("'HVW")
+    np.testing.assert_allclose(x_read, x)
+    np.testing.assert_allclose(y_read, y)
+    np.testing.assert_allclose(z_read, z)
+    np.testing.assert_allclose(c_read, c)
 
 
 def test_generate_at_bellhop3d_env_writes_bathymetry_3d_grid(tmp_path):
@@ -3029,8 +3539,8 @@ def test_generate_at_bellhop3d_env_writes_bathymetry_3d_grid(tmp_path):
             num_elevation_beams=20,
             num_azimuth_beams=24,
             step_size=10.0,
-            box_x=10.0,
-            box_y=10.0,
+            box_x=10000.0,
+            box_y=10000.0,
             box_z=20500.0,
         ),
     )
@@ -3051,6 +3561,96 @@ def test_generate_at_bellhop3d_env_writes_bathymetry_3d_grid(tmp_path):
         "2000 3000",
         "4000 5000",
     ]
+
+
+def test_generate_at_bellhop3d_env_writes_long_format_bottom_provinces(tmp_path):
+    config = SimulationConfig(
+        project="bellhop3d provinces",
+        frequency=100.0,
+        environment=EnvironmentModel(
+            ssp=SSPModel(type="c-linear", data=[SSPLayer(0.0, 1500.0), SSPLayer(100.0, 1500.0)]),
+            surface=BoundaryCondition(type="vacuum", depth=0.0),
+            bottom=BoundaryCondition(
+                type="acousto-elastic",
+                depth=100.0,
+                bathymetry_3d=Bathymetry3DModel(
+                    x=[-100.0, 100.0],
+                    y=[-50.0, 50.0],
+                    z=[[100.0, 100.0], [100.0, 100.0]],
+                    province_indices=[[1, 2], [1, 2]],
+                    province_properties=[
+                        (1600.0, 0.0, 1.2, 0.0, 0.0),
+                        (1800.0, 600.0, 1.8, 0.2, 0.1),
+                    ],
+                ),
+            ),
+        ),
+        geometry=GeometryModel(
+            source=SourceModel(depths=[50.0]),
+            receivers=ReceiverModel(ranges=[100.0], depths=[50.0]),
+        ),
+        solver=Bellhop3DConfig(
+            elevation_angles=(-10.0, 10.0),
+            azimuth_angles=(0.0, 0.0),
+            num_elevation_beams=3,
+            num_azimuth_beams=1,
+            step_size=5.0,
+        ),
+    )
+
+    env_path = tmp_path / "provinces.env"
+    generate_at_bellhop3d_env(config, env_path, run_type="C")
+    provinces = read_at_bathymetry_3d_provinces(env_path.with_suffix(".bty"))
+
+    assert provinces.interpolation == "RL"
+    np.testing.assert_array_equal(provinces.province_indices, [[1, 2], [1, 2]])
+    np.testing.assert_allclose(provinces.province_properties[1], [1800.0, 600.0, 1.8, 0.2, 0.1])
+
+
+def test_generate_at_bellhop3d_env_writes_grain_size_bottom_provinces(tmp_path):
+    config = SimulationConfig(
+        project="bellhop3d grain provinces",
+        frequency=100.0,
+        environment=EnvironmentModel(
+            ssp=SSPModel(
+                type="c-linear",
+                data=[SSPLayer(depth=0.0, c=1500.0), SSPLayer(depth=200.0, c=1500.0)],
+            ),
+            surface=BoundaryCondition(type="vacuum", depth=0.0),
+            bottom=BoundaryCondition(
+                type="grain-size",
+                depth=200.0,
+                grain_size_phi=3.0,
+                bathymetry_3d=Bathymetry3DModel(
+                    x=[-1000.0, 2000.0],
+                    y=[-1000.0, 1000.0],
+                    z=[[200.0, 200.0], [200.0, 200.0]],
+                    province_indices=[[1, 2], [1, 2]],
+                    province_grain_sizes=[0.0, 3.0],
+                ),
+            ),
+        ),
+        geometry=GeometryModel(
+            source=SourceModel(depths=[100.0]),
+            receivers=ReceiverModel(ranges=[1000.0], depths=[100.0]),
+        ),
+        solver=Bellhop3DConfig(
+            elevation_angles=(-10.0, 10.0),
+            azimuth_angles=(0.0, 0.0),
+            num_elevation_beams=21,
+            num_azimuth_beams=1,
+        ),
+    )
+
+    env_path = tmp_path / "grain_provinces.env"
+    generate_at_bellhop3d_env(config, env_path, run_type="C")
+
+    assert "'G~' 0.0" in env_path.read_text().splitlines()
+    assert "200.0 3.0 /" in env_path.read_text().splitlines()
+    provinces = read_at_bathymetry_3d_provinces(env_path.with_suffix(".bty"))
+    assert provinces.province_property_kind == "grain_size"
+    assert provinces.province_properties.shape == (2, 1)
+    np.testing.assert_allclose(provinces.province_properties[:, 0], [0.0, 3.0])
 
 
 def test_read_at_bty_accepts_comments_slash_and_unquoted_interpolation(tmp_path):

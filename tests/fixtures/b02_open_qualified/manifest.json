@@ -1,0 +1,15 @@
+{
+  "purpose": "Private local B02 open-waveguide regression reference; all 588 original points",
+  "sha256": "494994f45c4196453a502fc9072df202d18591104f5802929adcb0814a2788a7",
+  "source": "reports/b02_reference_qualification_2026_10_18/qualified-reference.npz",
+  "qualification": "reports/b02_reference_qualification_2026_10_18/qualification.json",
+  "method": "Independent scalar interface Green, exact J0, direct-wave subtraction, SCOOTER finite-element cross-check; no native Kraken modes",
+  "convention": "exp(-i omega t); negative spherical unit Green -exp(ikR)/R",
+  "scope": "100 Hz; 200 m uniform lossless water 1500 m/s rho 1; 1800 m/s fluid bottom rho 1.8, 0.5 dB/wavelength AT CRCI; source 50 m; depths 50,100,150 m; ranges 500:100:20000 m",
+  "thresholds": {
+    "pressure_relative_l2": 0.001,
+    "tl_median_db": 0.2,
+    "tl_p95_db": 1.0
+  },
+  "fitted_gain_or_phase": false
+}

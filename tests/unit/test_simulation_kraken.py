@@ -3,19 +3,24 @@ import numpy as np
 from pyacoustics.schema import SimulationConfig, EnvironmentModel, SSPModel, SSPLayer, BoundaryCondition, GeometryModel, SourceModel, ReceiverModel, KrakenConfig
 from pyacoustics.simulation import Simulation
 from pyacoustics.solvers.external import KrakenExternal
-from pyacoustics.solvers.external_io import read_at_mod, read_at_mod_metadata, read_at_mod_wavenumbers
+from pyacoustics.solvers.external_io import (
+    read_at_mod,
+    read_at_mod_frequency_sets,
+    read_at_mod_metadata,
+    read_at_mod_wavenumbers,
+)
 from pyacoustics.solvers.kraken import PyKraken
 from pyacoustics.solvers.kraken.core import complex_sound_speed
 
 
-def _kraken_external_config(ssp_layers=None, bottom=None):
+def _kraken_external_config(ssp_layers=None, bottom=None, surface=None):
     ssp = SSPModel(type="c-linear", data=ssp_layers or [
         SSPLayer(depth=0.0, c=1500.0),
         SSPLayer(depth=100.0, c=1500.0),
     ])
     env = EnvironmentModel(
         ssp=ssp,
-        surface=BoundaryCondition(type="vacuum"),
+        surface=surface or BoundaryCondition(type="vacuum"),
         bottom=bottom or BoundaryCondition(type="rigid", depth=100.0),
     )
     geom = GeometryModel(
@@ -43,6 +48,18 @@ def test_kraken_external_uses_real_solver_for_lossless_acoustic_halfspace():
         depth=100.0,
         c_p=1600.0,
         density=1.8,
+        attenuation_p=0.0,
+    ))
+
+    assert not KrakenExternal._needs_krakenc(config)
+
+
+def test_kraken_external_uses_real_solver_for_lossless_acoustic_surface_halfspace():
+    config = _kraken_external_config(surface=BoundaryCondition(
+        type="acousto-elastic",
+        depth=0.0,
+        c_p=1450.0,
+        density=1.1,
         attenuation_p=0.0,
     ))
 
@@ -78,10 +95,45 @@ def test_kraken_external_uses_real_solver_for_lossless_acoustic_halfspace():
             density=1.8,
             reflection_table=[(0.0, 0.8, 0.0), (90.0, 0.8, 0.0)],
         )),
+        _kraken_external_config(surface=BoundaryCondition(
+            type="acousto-elastic",
+            depth=0.0,
+            c_p=1450.0,
+            density=1.1,
+            attenuation_p=0.2,
+        )),
+        _kraken_external_config(surface=BoundaryCondition(
+            type="acousto-elastic",
+            depth=0.0,
+            c_p=1800.0,
+            c_s=600.0,
+            density=1.8,
+        )),
     ],
 )
 def test_kraken_external_uses_complex_solver_for_lossy_or_tabulated_cases(config):
     assert KrakenExternal._needs_krakenc(config)
+
+
+def test_kraken_external_requires_krakenc_for_complex_cases(tmp_path):
+    config = _kraken_external_config(surface=BoundaryCondition(
+        type="acousto-elastic",
+        depth=0.0,
+        c_p=1800.0,
+        c_s=600.0,
+        density=1.8,
+    ))
+
+    with pytest.raises(RuntimeError, match="krakenc executable"):
+        KrakenExternal(config, bin_path=str(tmp_path)).run()
+
+
+def test_kraken_external_requires_field_before_creating_inputs(tmp_path):
+    kraken = tmp_path / "kraken"
+    kraken.touch()
+
+    with pytest.raises(RuntimeError, match="field executable"):
+        KrakenExternal(_kraken_external_config(), bin_path=str(tmp_path)).run()
 
 
 def test_kraken_simulation_integration():
@@ -316,6 +368,25 @@ def test_kraken_write_modes_roundtrip(tmp_path):
     assert metadata["nmedia"] == len(result["mode_metadata"]["media"])
 
 
+def test_kraken_broadband_modes_write_one_at_mode_set_per_frequency(tmp_path):
+    config = _kraken_external_config()
+    config.solver.frequencies_hz = [40.0, 60.0]
+    solver = PyKraken(config)
+
+    result = solver.run_normal_modes_broadband()
+    mod_path = tmp_path / "native_broadband.mod"
+    solver.write_modes(result, mod_path)
+
+    assert result["tl_grid"].shape[0] == 2
+    assert len(result["frequency_results"]) == 2
+    mode_sets = read_at_mod_frequency_sets(mod_path)
+    assert len(mode_sets) == 2
+    np.testing.assert_allclose([item.frequency_hz for item in mode_sets], [40.0, 60.0])
+    for mode_set, frequency_result in zip(mode_sets, result["frequency_results"]):
+        np.testing.assert_allclose(mode_set.modes, frequency_result["modes"].conj().astype(np.complex64))
+        np.testing.assert_allclose(mode_set.wavenumbers_1pm, frequency_result["wavenumbers"].conj().astype(np.complex64))
+
+
 def test_kraken_write_modes_preserves_multi_medium_metadata(tmp_path):
     ssp = SSPModel(type="c-linear", data=[
         SSPLayer(depth=0.0, c=1495.0, density=1.0),
@@ -391,8 +462,8 @@ def test_kraken_write_modes_preserves_lossy_elastic_bottom_metadata(tmp_path):
     metadata = read_at_mod_metadata(mod_path)
 
     assert metadata["bottom"]["bc"] == "A"
-    np.testing.assert_allclose(metadata["bottom"]["c_p"], complex_sound_speed(1700.0, 0.3), rtol=1.0e-6)
-    np.testing.assert_allclose(metadata["bottom"]["c_s"], complex_sound_speed(600.0, 0.05), rtol=1.0e-6)
+    np.testing.assert_allclose(metadata["bottom"]["c_p"], complex_sound_speed(1700.0, 0.3).conjugate(), rtol=1.0e-6)
+    np.testing.assert_allclose(metadata["bottom"]["c_s"], complex_sound_speed(600.0, 0.05).conjugate(), rtol=1.0e-6)
     np.testing.assert_allclose(metadata["bottom"]["rho"], 1.8)
     np.testing.assert_allclose(metadata["bottom"]["depth"], 100.0)
 

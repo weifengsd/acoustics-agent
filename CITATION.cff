@@ -1,10 +1,13 @@
 cff-version: 1.2.0
-message: "Research outputs that materially use acoustics-agent or results produced by it should cite this software repository."
+message: "If you use acoustics-agent in your research or publications, please cite it with the author name, year, and http://uacomm.com."
 title: "acoustics-agent"
 type: software
 authors:
-  - name: "acoustics-agent contributors"
+  - family-names: "Feng"
+    given-names: "Wei"
+    alias: "冯玮"
 repository-code: "https://github.com/weifengsd/acoustics-agent"
-url: "https://github.com/weifengsd/acoustics-agent"
-license: MIT
-version: 0.1.0
+url: "http://uacomm.com"
+license: GPL-3.0-or-later
+version: 2.2.0
+date-released: "2026-12-29"

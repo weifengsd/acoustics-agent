@@ -123,7 +123,7 @@ def run_at_arrival_data(
     at_bin_path: str | Path | None = None,
     run_type: str = "A",
 ) -> ArrivalData:
-    """Run AT Bellhop in arrivals mode and parse its ASCII ``.arr`` output."""
+    """Run AT Bellhop in arrivals mode and parse its ASCII or binary ``.arr`` output."""
 
     external = ExternalSolver(config, bin_path=str(at_bin_path) if at_bin_path else None)
     if not external.is_available("bellhop"):

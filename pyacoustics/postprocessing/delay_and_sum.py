@@ -269,6 +269,149 @@ def read_arrivals_ascii(path: str | Path) -> ArrivalData:
     )
 
 
+def _read_fortran_record(stream, marker_bytes: int) -> bytes:
+    """Read one sequential-unformatted Fortran record with validated markers."""
+
+    marker_dtype = "<i4" if marker_bytes == 4 else "<i8"
+    raw_marker = stream.read(marker_bytes)
+    if len(raw_marker) != marker_bytes:
+        raise ValueError("Unexpected end of binary arrivals file")
+    size = int(np.frombuffer(raw_marker, dtype=marker_dtype, count=1)[0])
+    if size < 0:
+        raise ValueError("Unsupported segmented Fortran record in binary arrivals file")
+    payload = stream.read(size)
+    end_marker = stream.read(marker_bytes)
+    if len(payload) != size or len(end_marker) != marker_bytes:
+        raise ValueError("Truncated Fortran record in binary arrivals file")
+    if int(np.frombuffer(end_marker, dtype=marker_dtype, count=1)[0]) != size:
+        raise ValueError("Mismatched Fortran record markers in binary arrivals file")
+    return payload
+
+
+def _binary_record_array(payload: bytes, dtype: str, count: int, label: str) -> np.ndarray:
+    values = np.frombuffer(payload, dtype=dtype)
+    if values.size != count:
+        raise ValueError(f"Invalid {label} record in binary arrivals file")
+    return values.copy()
+
+
+def _read_arrivals_binary_with_markers(path: Path, marker_bytes: int) -> ArrivalData:
+    with path.open("rb") as stream:
+        flag = _read_fortran_record(stream, marker_bytes).decode("ascii", errors="strict").strip(" '\x00")
+        if flag not in {"2D", "3D"}:
+            raise ValueError("Not a binary AT arrivals file")
+        is_3d = flag == "3D"
+        frequency = float(_binary_record_array(_read_fortran_record(stream, marker_bytes), "<f4", 1, "frequency")[0])
+
+        def read_counted(dtype: str, label: str) -> np.ndarray:
+            payload = _read_fortran_record(stream, marker_bytes)
+            if len(payload) < 4:
+                raise ValueError(f"Invalid {label} header in binary arrivals file")
+            count = int(np.frombuffer(payload[:4], dtype="<i4", count=1)[0])
+            if count < 0:
+                raise ValueError(f"Invalid {label} count in binary arrivals file")
+            return _binary_record_array(payload[4:], dtype, count, label)
+
+        source_x = read_counted("<f8", "source x") if is_3d else None
+        source_y = read_counted("<f8", "source y") if is_3d else None
+        source_depths = read_counted("<f4", "source depth")
+        receiver_depths = read_counted("<f4", "receiver depth")
+        receiver_ranges = read_counted("<f8", "receiver range")
+        receiver_bearings = read_counted("<f8", "receiver bearing") if is_3d else None
+
+        nsz = source_depths.size
+        nrz = receiver_depths.size
+        nrr = receiver_ranges.size
+        ntheta = receiver_bearings.size if is_3d else 1
+        arrivals = np.empty((nrr, nrz, ntheta, nsz), dtype=object) if is_3d else np.empty((nrr, nrz, nsz), dtype=object)
+
+        for isd in range(nsz):
+            _binary_record_array(_read_fortran_record(stream, marker_bytes), "<i4", 1, "maximum arrival count")
+            for itheta in range(ntheta):
+                for iz in range(nrz):
+                    for ir in range(nrr):
+                        narr = int(_binary_record_array(_read_fortran_record(stream, marker_bytes), "<i4", 1, "arrival count")[0])
+                        if narr < 0:
+                            raise ValueError("Invalid arrival count in binary arrivals file")
+                        if narr == 0:
+                            record = _empty_record(is_3d)
+                        else:
+                            values = np.empty((narr, 10 if is_3d else 8), dtype=np.float64)
+                            for index in range(narr):
+                                payload = _read_fortran_record(stream, marker_bytes)
+                                values[index] = _binary_record_array(
+                                    payload, "<f4", 10 if is_3d else 8, "arrival"
+                                )
+                            phases = np.deg2rad(values[:, 1])
+                            if is_3d:
+                                record = ArrivalRecord(
+                                    amplitudes=values[:, 0] * np.exp(1j * phases),
+                                    delays=values[:, 2] + 1j * values[:, 3],
+                                    src_decl_angles=values[:, 4],
+                                    src_azim_angles=values[:, 5],
+                                    rcvr_decl_angles=values[:, 6],
+                                    rcvr_azim_angles=values[:, 7],
+                                    phase_angles=phases,
+                                    num_top_bounces=values[:, 8].astype(np.int16),
+                                    num_bottom_bounces=values[:, 9].astype(np.int16),
+                                )
+                            else:
+                                record = ArrivalRecord(
+                                    amplitudes=values[:, 0] * np.exp(1j * phases),
+                                    delays=values[:, 2] + 1j * values[:, 3],
+                                    src_decl_angles=values[:, 4],
+                                    rcvr_decl_angles=values[:, 5],
+                                    phase_angles=phases,
+                                    num_top_bounces=values[:, 6].astype(np.int16),
+                                    num_bottom_bounces=values[:, 7].astype(np.int16),
+                                )
+                        if is_3d:
+                            arrivals[ir, iz, itheta, isd] = record
+                        else:
+                            arrivals[ir, iz, isd] = record
+
+    return ArrivalData(
+        is_3d=is_3d,
+        frequency=frequency,
+        source_depths=source_depths,
+        receiver_depths=receiver_depths,
+        receiver_ranges=receiver_ranges,
+        receiver_bearings=receiver_bearings,
+        source_x=source_x,
+        source_y=source_y,
+        arrivals=arrivals,
+    )
+
+
+def read_arrivals_binary(path: str | Path) -> ArrivalData:
+    """Read an AT binary ``.arr`` file from Bellhop or Bellhop3D.
+
+    AT binaries use sequential-unformatted Fortran records.  The standard
+    four-byte marker layout is used by the distributed executables; an
+    eight-byte marker fallback supports common compiler configurations.
+    """
+
+    source = Path(path)
+    errors: list[Exception] = []
+    for marker_bytes in (4, 8):
+        try:
+            return _read_arrivals_binary_with_markers(source, marker_bytes)
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            errors.append(error)
+    raise ValueError(f"Unable to parse AT binary arrivals file: {source}") from errors[-1]
+
+
+def read_arrivals(path: str | Path) -> ArrivalData:
+    """Read either ASCII or binary AT ``.arr`` arrivals."""
+
+    source = Path(path)
+    with source.open("rb") as stream:
+        prefix = stream.read(16)
+    if prefix.lstrip().startswith((b"'2D'", b"'3D'")):
+        return read_arrivals_ascii(source)
+    return read_arrivals_binary(source)
+
+
 def _point_source_arrival_factor(receiver_range: float) -> float:
     return 1.0e5 if receiver_range == 0.0 else 1.0 / np.sqrt(receiver_range)
 
@@ -854,7 +997,7 @@ def synthesize_from_arrivals_file(
 ) -> DelayAndSumResult:
     """Convenience wrapper for file-based workflows."""
 
-    arrival_data = read_arrivals_ascii(arrivals_path)
+    arrival_data = read_arrivals(arrivals_path)
     result = delay_and_sum(arrival_data, source_waveform, sample_rate=sample_rate, **kwargs)
     if output_mat_path is not None:
         save_matlab_timeseries(result, output_mat_path, plot_title=Path(arrivals_path).stem)
@@ -870,6 +1013,8 @@ __all__ = [
     "matched_filter_timeseries",
     "prepare_source_waveform",
     "read_arrivals_ascii",
+    "read_arrivals_binary",
+    "read_arrivals",
     "save_matched_filter_matlab",
     "save_matlab_timeseries",
     "synthesize_from_arrivals_file",

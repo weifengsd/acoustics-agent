@@ -18,8 +18,11 @@ from pyacoustics.solvers.bellhop.beam import (
     compute_tl_field_incoherent,
     compute_tl_field_simple_gaussian_coherent,
     compute_tl_field_semicoherent,
+    compute_tl_field_cerveny_ray_centered,
+    compute_tl_field_cerveny_cartesian,
 )
 from pyacoustics.solvers.bellhop.core import PyBellhop
+from pyacoustics.solvers.attenuation import volume_attenuation_db_per_km
 from pyacoustics.solvers.external import ExternalSolver
 from pyacoustics.solvers.external_io import generate_at_bellhop_env, read_at_prt, read_at_shd_full
 
@@ -148,18 +151,30 @@ def compute_native_tl_grid(
     native_config.geometry.receivers.ranges = np.asarray(r_grid, dtype=np.float64).tolist()
     native_config.geometry.receivers.depths = np.asarray(z_grid, dtype=np.float64).tolist()
 
-    angles = native_config.solver.angles
-    d_alpha = np.radians(angles[1] - angles[0]) / max(native_config.solver.num_beams - 1, 1)
-    use_thorp = native_config.environment.absorption_model == "thorp"
+    volume_attenuation = volume_attenuation_db_per_km(native_config.environment, native_config.frequency)
+    use_thorp = False
     beam_type = getattr(native_config.solver, "beam_type", "default")
+    if beam_type == "geometric_gaussian_ray_centered" or (beam_type == "simple_gaussian" and run_type != "C"):
+        raise NotImplementedError(f"{beam_type} has no native {run_type} field implementation; no Cartesian fallback")
+    if beam_type == "geometric_hat_ray_centered":
+        from pyacoustics.simulation import Simulation
+        sim = Simulation(native_config)
+        compute = {"C":sim.compute_coherent_tl, "I":sim.compute_incoherent_tl,
+                   "S":sim.compute_semicoherent_tl}[run_type]
+        return compute(r_grid=np.asarray(r_grid, dtype=float), z_grid=np.asarray(z_grid, dtype=float))
     line_source = getattr(native_config.solver, "source_type", "point") == "line"
-    use_hat_kernel = beam_type in {"default", "geometric_hat", "geometric_hat_ray_centered"}
+    use_hat_kernel = beam_type in {"default", "geometric_hat"}
+    is_cerveny_ray_centered = beam_type == "cerveny_ray_centered"
+    is_cerveny_cartesian = beam_type == "cerveny_cartesian"
     solver = PyBellhop(native_config)
+    if solver.has_water_loss:
+        volume_attenuation = 0.0
     source_depths = np.asarray(native_config.geometry.source.depths, dtype=np.float64)
     tl_by_source = []
 
     for source_depth in source_depths:
         beam_data = solver.run_beam_tracing(source_depth=float(source_depth))
+        d_alpha = beam_data["d_alpha"]
         args = (
             np.asarray(r_grid, dtype=np.float64),
             np.asarray(z_grid, dtype=np.float64),
@@ -175,9 +190,75 @@ def compute_native_tl_grid(
             beam_data["c_src"],
             d_alpha,
         )
-        if run_type == "C":
+        if is_cerveny_ray_centered:
+            tl_by_source.append(
+                compute_tl_field_cerveny_ray_centered(
+                    np.asarray(r_grid, dtype=np.float64),
+                    np.asarray(z_grid, dtype=np.float64),
+                    beam_data["ray_r"], beam_data["ray_z"], beam_data["ray_c"], beam_data["ray_tau"],
+                    beam_data["ray_p"], beam_data["ray_q"],
+                    beam_data["ray_p_secondary"], beam_data["ray_q_secondary"],
+                    beam_data["ray_amp"], beam_data["ray_phase"], beam_data["ray_npts"], beam_data["ray_alphas"],
+                    native_config.frequency, beam_data["c_src"], d_alpha,
+                    width=getattr(native_config.solver, "cerveny_width", "M"),
+                    epsilon_multiplier=float(getattr(native_config.solver, "cerveny_epsilon_multiplier", 1.0)),
+                    loop_range_km=float(getattr(native_config.solver, "cerveny_loop_range_km", 25.0)),
+                    beam_window=int(getattr(native_config.solver, "cerveny_beam_window", 5)),
+                    num_images=int(getattr(native_config.solver, "cerveny_num_images", 1)),
+                    component=getattr(native_config.solver, "cerveny_component", "P"),
+                    source_dc_dz=beam_data["source_dc_dz"],
+                    ray_xi=beam_data["ray_xi"], ray_zeta=beam_data["ray_zeta"],
+                    ray_top_bnc=beam_data["ray_top_bnc"], ray_bot_bnc=beam_data["ray_bot_bnc"],
+                    reflection_phase_in_amplitude=True,
+                    surface_depth=float(native_config.environment.surface.depth or 0.0),
+                    bottom_depth=float(native_config.environment.bottom.depth or 0.0),
+                    line_source=line_source,
+                    volume_attenuation_db_per_km=volume_attenuation,
+                    coherent=run_type == "C",
+                    semicoherent=run_type == "S",
+                    source_depth=float(source_depth),
+                )
+            )
+        elif is_cerveny_cartesian:
+            tl_by_source.append(
+                compute_tl_field_cerveny_cartesian(
+                    np.asarray(r_grid, dtype=np.float64),
+                    np.asarray(z_grid, dtype=np.float64),
+                    beam_data["ray_r"], beam_data["ray_z"], beam_data["ray_c"], beam_data["ray_tau"],
+                    beam_data["ray_xi"], beam_data["ray_zeta"],
+                    beam_data["ray_p"], beam_data["ray_q"],
+                    beam_data["ray_p_secondary"], beam_data["ray_q_secondary"],
+                    beam_data["ray_dc_dr"], beam_data["ray_dc_dz"],
+                    beam_data["ray_amp"], beam_data["ray_phase"], beam_data["ray_npts"], beam_data["ray_alphas"],
+                    native_config.frequency, beam_data["c_src"], d_alpha,
+                    ray_top_bnc=beam_data["ray_top_bnc"], ray_bot_bnc=beam_data["ray_bot_bnc"],
+                    reflection_phase_in_amplitude=True,
+                    width=getattr(native_config.solver, "cerveny_width", "M"),
+                    epsilon_multiplier=float(getattr(native_config.solver, "cerveny_epsilon_multiplier", 1.0)),
+                    loop_range_km=float(getattr(native_config.solver, "cerveny_loop_range_km", 25.0)),
+                    beam_window=int(getattr(native_config.solver, "cerveny_beam_window", 5)),
+                    num_images=int(getattr(native_config.solver, "cerveny_num_images", 1)),
+                    component=getattr(native_config.solver, "cerveny_component", "P"),
+                    source_dc_dz=beam_data["source_dc_dz"],
+                    surface_depth=float(native_config.environment.surface.depth or 0.0),
+                    bottom_depth=float(native_config.environment.bottom.depth or 0.0),
+                    line_source=line_source,
+                    volume_attenuation_db_per_km=volume_attenuation,
+                    coherent=run_type == "C",
+                    semicoherent=run_type == "S",
+                    source_depth=float(source_depth),
+                )
+            )
+        elif run_type == "C":
             if use_hat_kernel:
-                tl_by_source.append(compute_tl_field_hat_coherent(*args, use_thorp=use_thorp, line_source=line_source))
+                tl_by_source.append(
+                    compute_tl_field_hat_coherent(
+                        *args,
+                        use_thorp=use_thorp,
+                        line_source=line_source,
+                        volume_attenuation_db_per_km=volume_attenuation,
+                    )
+                )
             elif beam_type == "simple_gaussian":
                 tl_by_source.append(
                     compute_tl_field_simple_gaussian_coherent(
@@ -194,12 +275,20 @@ def compute_native_tl_grid(
                         native_config.frequency,
                         beam_data["c_src"],
                         d_alpha,
-                        float(native_config.solver.step_size),
+                        float(solver.h),
                         line_source=line_source,
+                        volume_attenuation_db_per_km=volume_attenuation,
                     )
                 )
             else:
-                tl_by_source.append(compute_tl_field_coherent(*args, use_thorp=use_thorp, line_source=line_source))
+                tl_by_source.append(
+                    compute_tl_field_coherent(
+                        *args,
+                        use_thorp=use_thorp,
+                        line_source=line_source,
+                        volume_attenuation_db_per_km=volume_attenuation,
+                    )
+                )
         elif run_type == "S":
             if use_hat_kernel:
                 tl_by_source.append(
@@ -208,6 +297,7 @@ def compute_native_tl_grid(
                         float(source_depth),
                         use_thorp=use_thorp,
                         line_source=line_source,
+                        volume_attenuation_db_per_km=volume_attenuation,
                     )
                 )
             else:
@@ -217,13 +307,29 @@ def compute_native_tl_grid(
                         float(source_depth),
                         use_thorp=use_thorp,
                         line_source=line_source,
+                        volume_attenuation_db_per_km=volume_attenuation,
                     )
                 )
         elif use_hat_kernel:
-            tl_by_source.append(compute_tl_field_hat_incoherent(*args, use_thorp=use_thorp, line_source=line_source))
+            tl_by_source.append(
+                compute_tl_field_hat_incoherent(
+                    *args,
+                    use_thorp=use_thorp,
+                    line_source=line_source,
+                    volume_attenuation_db_per_km=volume_attenuation,
+                )
+            )
         else:
-            tl_by_source.append(compute_tl_field_incoherent(*args, use_thorp=use_thorp, line_source=line_source))
+            tl_by_source.append(
+                compute_tl_field_incoherent(
+                    *args,
+                    use_thorp=use_thorp,
+                    line_source=line_source,
+                    volume_attenuation_db_per_km=volume_attenuation,
+                )
+            )
 
+        del args, beam_data
     if source_depths.size == 1:
         return tl_by_source[0]
     return np.stack(tl_by_source, axis=0)

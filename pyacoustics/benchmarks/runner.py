@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
 import os
+import platform
 import shutil
+import subprocess
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Sequence
 
+import numpy as np
+
 from pyacoustics.benchmarks.at_presets import (
     bellhop3d_smoke_thresholds,
     bellhop_smoke_thresholds,
+    bellhop_thresholds_by_kind,
     canonical_bellhop3d_arrival_benchmark_cases,
     canonical_bellhop3d_benchmark_cases,
     canonical_bellhop3d_ray_benchmark_cases,
@@ -55,6 +63,198 @@ class BenchmarkMatrixRun:
     rows: tuple[BenchmarkRow, ...]
     csv_path: Path | None
     json_path: Path | None
+    provenance_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class DualATBenchmarkRun:
+    """Two native-parity matrices and their oracle-to-oracle summary."""
+
+    primary: BenchmarkMatrixRun
+    comparison: BenchmarkMatrixRun
+    summary_path: Path | None = None
+
+
+_DUAL_ORACLE_METRICS = (
+    "active_overlap_fraction",
+    "tl_mae_db",
+    "tl_p90_abs_db",
+    "tl_max_abs_db",
+    "tl_bias_db",
+    "mode_count_delta",
+    "match_fraction",
+    "depth_mae_m",
+    "delay_mae_s",
+)
+
+
+def _benchmark_status_counts(rows: Sequence[BenchmarkRow]) -> dict[str, int]:
+    """Return a compact status summary without treating skipped rows as failures."""
+
+    passed = sum(1 for row in rows if row.get("passed") is True)
+    skipped = sum(1 for row in rows if row.get("skipped") is True)
+    return {"passed": passed, "failed": len(rows) - passed - skipped, "skipped": skipped}
+
+
+def summarize_dual_at_benchmark_rows(
+    primary_rows: Sequence[BenchmarkRow],
+    comparison_rows: Sequence[BenchmarkRow],
+) -> dict[str, object]:
+    """Summarize native-parity drift between two independently run AT oracles.
+
+    The values are deltas of native-vs-oracle metrics, not a direct subtraction
+    of two AT pressure fields.  That keeps the report valid for every existing
+    benchmark row type while retaining each oracle's own executable provenance.
+    """
+
+    def index(rows: Sequence[BenchmarkRow]) -> dict[tuple[str, ...], BenchmarkRow]:
+        indexed = {}
+        for row in rows:
+            key = tuple(str(row.get(field) or "") for field in ("case", "kind", "run_type", "method"))
+            if key in indexed:
+                raise ValueError(f"duplicate benchmark row identity: {key}")
+            indexed[key] = row
+        return indexed
+
+    primary_index = index(primary_rows)
+    comparison_index = index(comparison_rows)
+    comparisons: list[dict[str, object]] = []
+    for key in sorted(set(primary_index) | set(comparison_index)):
+        primary = primary_index.get(key)
+        comparison = comparison_index.get(key)
+        item: dict[str, object] = {
+            "case": key[0],
+            "kind": key[1],
+            "run_type": key[2],
+            "method": key[3],
+            "primary_present": primary is not None,
+            "comparison_present": comparison is not None,
+        }
+        if primary is not None:
+            item["primary_passed"] = primary.get("passed")
+            item["primary_skipped"] = primary.get("skipped", False)
+        if comparison is not None:
+            item["comparison_passed"] = comparison.get("passed")
+            item["comparison_skipped"] = comparison.get("skipped", False)
+
+        metrics: dict[str, dict[str, float]] = {}
+        if primary is not None and comparison is not None:
+            for metric in _DUAL_ORACLE_METRICS:
+                primary_value = primary.get(metric)
+                comparison_value = comparison.get(metric)
+                if isinstance(primary_value, bool) or isinstance(comparison_value, bool):
+                    continue
+                try:
+                    left = float(primary_value)
+                    right = float(comparison_value)
+                except (TypeError, ValueError):
+                    continue
+                if np.isfinite(left) and np.isfinite(right):
+                    metrics[metric] = {
+                        "primary": left,
+                        "comparison": right,
+                        "comparison_minus_primary": right - left,
+                    }
+        if metrics:
+            item["native_parity_metric_deltas"] = metrics
+        comparisons.append(item)
+
+    return {
+        "comparison_kind": "native_parity_metric_delta",
+        "primary": _benchmark_status_counts(primary_rows),
+        "comparison": _benchmark_status_counts(comparison_rows),
+        "row_count": len(comparisons),
+        "rows": comparisons,
+    }
+
+
+def _git_commit(repo_root: Path) -> str | None:
+    """Return the checked-out project commit when Git metadata is available."""
+
+    try:
+        result = subprocess.run(
+            ("git", "rev-parse", "HEAD"),
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def collect_benchmark_provenance(
+    *,
+    suite: str,
+    at_bin_path: str | Path | None,
+) -> dict[str, object]:
+    """Collect reproducible project and AT-binary identifiers for a matrix run."""
+
+    repo_root = Path(__file__).resolve().parents[2]
+    configured_at_bin = at_bin_path or os.environ.get("AT_BIN_PATH")
+    resolved_at_bin = Path(configured_at_bin).expanduser().resolve() if configured_at_bin else None
+    executables: dict[str, dict[str, object]] = {}
+    source_hashes = {
+        str(path.relative_to(repo_root)): _sha256_file(path)
+        for path in sorted((repo_root / "pyacoustics").rglob("*.py"))
+    }
+    try:
+        dirty = bool(subprocess.check_output(
+            ("git", "status", "--porcelain"), cwd=repo_root, text=True,
+        ).strip())
+    except (OSError, subprocess.CalledProcessError):
+        dirty = None
+    if resolved_at_bin is not None:
+        for name in ("bellhop", "bellhop3d", "kraken", "krakenc", "field", "field3d"):
+            path = resolved_at_bin / name
+            if not path.is_file():
+                path = resolved_at_bin / f"{name}.exe"
+            if path.is_file():
+                executables[name] = {
+                    "path": str(path),
+                    "sha256": _sha256_file(path),
+                    "size_bytes": path.stat().st_size,
+                }
+    return {
+        "suite": suite,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "project_commit": _git_commit(repo_root),
+        "project_dirty": dirty,
+        "python_version": platform.python_version(),
+        "platform": platform.platform(),
+        "python_source_sha256": hashlib.sha256(json.dumps(source_hashes, sort_keys=True).encode()).hexdigest(),
+        "python_source_files": source_hashes,
+        "at_bin_path": str(resolved_at_bin) if resolved_at_bin is not None else None,
+        "at_executables": executables,
+    }
+
+
+def write_benchmark_provenance(
+    output_dir: str | Path,
+    *,
+    suite: str,
+    at_bin_path: str | Path | None,
+) -> Path:
+    """Write the provenance sidecar associated with one canonical matrix run."""
+
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    path = output / f"canonical_{suite}_at_benchmark_provenance.json"
+    path.write_text(
+        json.dumps(collect_benchmark_provenance(suite=suite, at_bin_path=at_bin_path), indent=2, sort_keys=True)
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
 
 
 def _write_outputs(
@@ -219,18 +419,25 @@ def run_canonical_at_benchmark_matrix(
             bellhop_matrix = run_bellhop_benchmark_matrix(
                 bellhop_cases,
                 at_bin_path=at_bin_path,
-                thresholds=bellhop_smoke_thresholds(),
+                thresholds=bellhop_thresholds_by_kind(),
             )
             rows.extend(bellhop_matrix.rows)
 
     if suite in {"kraken", "all", "full"}:
         kraken_cases = canonical_kraken_benchmark_cases()
         external = ExternalSolver(kraken_cases[0].config, bin_path=str(at_bin_path) if at_bin_path else None)
-        has_kraken = external.is_available("kraken") or external.is_available("krakenc")
+        # The canonical matrix contains both lossless real-root and complex
+        # KRAKENC cases, so a single binary is not a sufficient prerequisite.
+        has_kraken = external.is_available("kraken")
+        has_krakenc = external.is_available("krakenc")
         has_field = external.is_available("field")
-        if skip_if_missing_at and not (has_kraken and has_field):
+        if skip_if_missing_at and not (has_kraken and has_krakenc and has_field):
             rows.extend(
-                _skipped_row(case.name, "kraken_tl", f"AT kraken/field executables not found in {external.bin_path}")
+                _skipped_row(
+                    case.name,
+                    "kraken_tl",
+                    f"AT kraken/krakenc/field executables not found in {external.bin_path}",
+                )
                 for case in kraken_cases
             )
         else:
@@ -364,7 +571,57 @@ def run_canonical_at_benchmark_matrix(
         write_csv=write_csv,
         write_json=write_json,
     )
-    return BenchmarkMatrixRun(rows=matrix_rows, csv_path=csv_path, json_path=json_path)
+    provenance_path = write_benchmark_provenance(output, suite=suite, at_bin_path=at_bin_path) if output is not None else None
+    return BenchmarkMatrixRun(
+        rows=matrix_rows,
+        csv_path=csv_path,
+        json_path=json_path,
+        provenance_path=provenance_path,
+    )
+
+
+def run_dual_at_benchmark_matrix(
+    *,
+    primary_at_bin_path: str | Path,
+    comparison_at_bin_path: str | Path,
+    output_dir: str | Path | None = None,
+    **kwargs,
+) -> DualATBenchmarkRun:
+    """Run the same canonical matrix against two AT executable directories.
+
+    Each oracle receives its own output directory and provenance sidecar.  The
+    resulting summary identifies status changes and deltas in native-parity
+    metrics, allowing divergent AT snapshots to be retained as evidence rather
+    than silently choosing one as the sole reference.
+    """
+
+    primary_path = Path(primary_at_bin_path).expanduser().resolve()
+    comparison_path = Path(comparison_at_bin_path).expanduser().resolve()
+    if primary_path == comparison_path:
+        raise ValueError("primary_at_bin_path and comparison_at_bin_path must be different directories")
+
+    output = Path(output_dir) if output_dir is not None else None
+    primary = run_canonical_at_benchmark_matrix(
+        at_bin_path=primary_path,
+        output_dir=output / "primary" if output is not None else None,
+        **kwargs,
+    )
+    comparison = run_canonical_at_benchmark_matrix(
+        at_bin_path=comparison_path,
+        output_dir=output / "comparison" if output is not None else None,
+        **kwargs,
+    )
+
+    summary_path = None
+    if output is not None:
+        output.mkdir(parents=True, exist_ok=True)
+        summary = summarize_dual_at_benchmark_rows(primary.rows, comparison.rows)
+        summary["primary_provenance_path"] = str(primary.provenance_path) if primary.provenance_path else None
+        summary["comparison_provenance_path"] = str(comparison.provenance_path) if comparison.provenance_path else None
+        summary_path = output / "dual_at_benchmark_comparison.json"
+        summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    return DualATBenchmarkRun(primary=primary, comparison=comparison, summary_path=summary_path)
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -374,6 +631,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--suite", choices=BENCHMARK_SUITES, default="all")
     parser.add_argument("--at-bin-path", type=Path)
+    parser.add_argument(
+        "--comparison-at-bin-path",
+        type=Path,
+        help="Run the same matrix against a second AT oracle and write native-parity deltas.",
+    )
     parser.add_argument("--output-dir", type=Path, default=Path("reports/at_benchmark"))
     parser.add_argument(
         "--sample-root",
@@ -423,8 +685,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """Command-line entry point for canonical AT benchmark matrices."""
 
-    args = _build_arg_parser().parse_args(argv)
-    result = run_canonical_at_benchmark_matrix(
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+    comparison_ok = True
+    run_kwargs = dict(
         suite=args.suite,
         at_bin_path=args.at_bin_path,
         output_dir=args.output_dir,
@@ -448,6 +712,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         at_matched_filter_output_filename=args.at_matched_filter_output_filename,
         at_matched_filter_timeout_s=args.at_matched_filter_timeout_s,
     )
+    if args.comparison_at_bin_path is not None:
+        if args.at_bin_path is None:
+            parser.error("--comparison-at-bin-path requires --at-bin-path")
+        dual_result = run_dual_at_benchmark_matrix(
+            primary_at_bin_path=args.at_bin_path,
+            comparison_at_bin_path=args.comparison_at_bin_path,
+            **{key: value for key, value in run_kwargs.items() if key != "at_bin_path"},
+        )
+        result = dual_result.primary
+        comparison_counts = _benchmark_status_counts(dual_result.comparison.rows)
+        comparison_ok = bool(dual_result.comparison.rows) and all(
+            row.get("passed") is True and not row.get("skipped")
+            for row in dual_result.comparison.rows
+        )
+        print(
+            "comparison: "
+            f"{comparison_counts['passed']}/{len(dual_result.comparison.rows)} passed, "
+            f"{comparison_counts['failed']} failed, {comparison_counts['skipped']} skipped"
+        )
+        if dual_result.summary_path is not None:
+            print(f"Comparison: {dual_result.summary_path}")
+        for line in _failure_summary_lines(dual_result.comparison.rows):
+            print(line)
+    else:
+        result = run_canonical_at_benchmark_matrix(**run_kwargs)
     passed = sum(1 for row in result.rows if row.get("passed"))
     skipped = sum(1 for row in result.rows if row.get("skipped"))
     failed = len(_failed_rows(result.rows))
@@ -460,15 +749,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"CSV: {result.csv_path}")
     if result.json_path is not None:
         print(f"JSON: {result.json_path}")
-    return 0 if args.allow_failures or passed == len(result.rows) else 1
+    if result.provenance_path is not None:
+        print(f"Provenance: {result.provenance_path}")
+    primary_ok = bool(result.rows) and passed == len(result.rows) and skipped == 0
+    return 0 if args.allow_failures or (primary_ok and comparison_ok) else 1
 
 
 __all__ = [
     "BENCHMARK_SUITES",
+    "DualATBenchmarkRun",
     "BenchmarkMatrixRun",
     "BenchmarkSuite",
+    "collect_benchmark_provenance",
     "main",
     "run_canonical_at_benchmark_matrix",
+    "run_dual_at_benchmark_matrix",
+    "summarize_dual_at_benchmark_rows",
+    "write_benchmark_provenance",
     "write_benchmark_report_plots",
 ]
 

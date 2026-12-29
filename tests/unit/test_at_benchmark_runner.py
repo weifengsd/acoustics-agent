@@ -1,15 +1,47 @@
 import csv
 import json
+from pathlib import Path
 
 import pytest
 
 from pyacoustics.benchmarks import runner as runner_module
-from pyacoustics.benchmarks.runner import run_canonical_at_benchmark_matrix, write_benchmark_report_plots
+from pyacoustics.benchmarks.runner import (
+    collect_benchmark_provenance,
+    run_canonical_at_benchmark_matrix,
+    run_dual_at_benchmark_matrix,
+    summarize_dual_at_benchmark_rows,
+    write_benchmark_report_plots,
+)
 
 
 class _Matrix:
     def __init__(self, rows):
         self.rows = tuple(rows)
+
+
+def test_dual_oracle_cli_fails_when_only_comparison_fails(monkeypatch):
+    def dual(**kwargs):
+        good = runner_module.BenchmarkMatrixRun(({"case": "a", "passed": True},), None, None)
+        bad = runner_module.BenchmarkMatrixRun(({"case": "a", "passed": False, "failures": "pressure"},), None, None)
+        return runner_module.DualATBenchmarkRun(good, bad)
+    monkeypatch.setattr(runner_module, "run_dual_at_benchmark_matrix", dual)
+    args = ["--suite", "bellhop3d", "--at-bin-path", "/primary", "--comparison-at-bin-path", "/candidate"]
+    assert runner_module.main(args) == 1
+    assert runner_module.main(args + ["--allow-failures"]) == 0
+
+
+def test_comparison_cli_requires_primary_without_name_error():
+    with pytest.raises(SystemExit) as exc:
+        runner_module.main(["--comparison-at-bin-path", "/candidate"])
+    assert exc.value.code == 2
+
+
+def test_dual_summary_does_not_silently_overwrite_duplicate_case_rows():
+    row = {"case": "same", "kind": "tl", "passed": True, "run_type": "C"}
+    other = dict(row, run_type="I")
+    assert summarize_dual_at_benchmark_rows((row, other), (row, other))["row_count"] == 2
+    with pytest.raises(ValueError, match="duplicate benchmark row identity"):
+        summarize_dual_at_benchmark_rows((row, row), (row,))
 
 
 def test_write_benchmark_report_plots_creates_status_and_coverage_figures(tmp_path):
@@ -26,6 +58,82 @@ def test_write_benchmark_report_plots_creates_status_and_coverage_figures(tmp_pa
     assert coverage_path == tmp_path / "figures" / "unit_benchmark_kind_coverage.png"
     assert status_path.stat().st_size > 0
     assert coverage_path.stat().st_size > 0
+
+
+def test_collect_benchmark_provenance_hashes_available_at_executables(tmp_path, monkeypatch):
+    binary = tmp_path / "bellhop"
+    binary.write_bytes(b"at-bellhop-fixture")
+    monkeypatch.setattr(runner_module, "_git_commit", lambda _root: "project-commit")
+
+    provenance = collect_benchmark_provenance(suite="bellhop", at_bin_path=tmp_path)
+
+    assert provenance["suite"] == "bellhop"
+    assert provenance["project_commit"] == "project-commit"
+    assert provenance["at_bin_path"] == str(tmp_path.resolve())
+    assert provenance["at_executables"] == {
+        "bellhop": {
+            "path": str(binary),
+            "sha256": "ac98d35981b0e7dc882600a059a2e7a8605431940314f9aeb3c75a983903abc4",
+            "size_bytes": len(b"at-bellhop-fixture"),
+        }
+    }
+
+
+def test_summarize_dual_at_benchmark_rows_reports_status_and_metric_deltas():
+    summary = summarize_dual_at_benchmark_rows(
+        (
+            {"case": "munk", "kind": "bellhop3d_tl", "passed": True, "tl_mae_db": 0.03},
+            {"case": "field", "kind": "kraken_tl", "passed": False, "skipped": True},
+        ),
+        (
+            {"case": "munk", "kind": "bellhop3d_tl", "passed": True, "tl_mae_db": 0.05},
+            {"case": "field", "kind": "kraken_tl", "passed": False, "skipped": False},
+        ),
+    )
+
+    assert summary["primary"] == {"passed": 1, "failed": 0, "skipped": 1}
+    assert summary["comparison"] == {"passed": 1, "failed": 1, "skipped": 0}
+    munk = next(row for row in summary["rows"] if row["case"] == "munk")
+    assert munk["native_parity_metric_deltas"]["tl_mae_db"] == {
+        "primary": 0.03,
+        "comparison": 0.05,
+        "comparison_minus_primary": pytest.approx(0.02),
+    }
+
+
+def test_run_dual_at_benchmark_matrix_writes_separate_oracle_artifacts(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_run_canonical_at_benchmark_matrix(*, at_bin_path=None, output_dir=None, **kwargs):
+        calls.append((Path(at_bin_path), Path(output_dir), kwargs))
+        return runner_module.BenchmarkMatrixRun(
+            rows=({"case": "case", "kind": "bellhop_tl", "passed": True, "tl_mae_db": 0.1},),
+            csv_path=None,
+            json_path=None,
+            provenance_path=Path(output_dir) / "provenance.json",
+        )
+
+    monkeypatch.setattr(runner_module, "run_canonical_at_benchmark_matrix", fake_run_canonical_at_benchmark_matrix)
+    primary = tmp_path / "primary-bin"
+    comparison = tmp_path / "comparison-bin"
+    primary.mkdir()
+    comparison.mkdir()
+
+    result = run_dual_at_benchmark_matrix(
+        primary_at_bin_path=primary,
+        comparison_at_bin_path=comparison,
+        suite="bellhop",
+        output_dir=tmp_path / "output",
+        write_csv=False,
+        write_json=False,
+    )
+
+    assert [call[0] for call in calls] == [primary.resolve(), comparison.resolve()]
+    assert [call[1] for call in calls] == [tmp_path / "output" / "primary", tmp_path / "output" / "comparison"]
+    assert result.summary_path == tmp_path / "output" / "dual_at_benchmark_comparison.json"
+    summary = json.loads(result.summary_path.read_text(encoding="utf-8"))
+    assert summary["primary_provenance_path"].endswith("primary/provenance.json")
+    assert summary["comparison_provenance_path"].endswith("comparison/provenance.json")
 
 
 def test_run_canonical_at_benchmark_matrix_writes_combined_outputs(monkeypatch, tmp_path):
@@ -121,6 +229,8 @@ def test_run_canonical_at_benchmark_matrix_writes_combined_outputs(monkeypatch, 
     assert [row["case"] for row in result.rows] == ["bellhop-a", "kraken-a"]
     assert result.csv_path.name == "canonical_all_at_benchmark_matrix.csv"
     assert result.json_path.name == "canonical_all_at_benchmark_matrix.json"
+    assert result.provenance_path.name == "canonical_all_at_benchmark_provenance.json"
+    assert json.loads(result.provenance_path.read_text(encoding="utf-8"))["suite"] == "all"
 
     with result.csv_path.open(newline="", encoding="utf-8") as handle:
         csv_rows = list(csv.DictReader(handle))
@@ -226,6 +336,7 @@ def test_run_canonical_at_benchmark_matrix_writes_full_outputs(monkeypatch, tmp_
     ]
     assert result.csv_path.name == "canonical_full_at_benchmark_matrix.csv"
     assert result.json_path.name == "canonical_full_at_benchmark_matrix.json"
+    assert result.provenance_path.name == "canonical_full_at_benchmark_provenance.json"
 
 
 def test_run_canonical_at_benchmark_matrix_can_run_one_suite_without_outputs(monkeypatch):
@@ -290,6 +401,7 @@ def test_run_canonical_at_benchmark_matrix_can_run_one_suite_without_outputs(mon
     assert result.rows == ({"case": "bellhop-only"},)
     assert result.csv_path is None
     assert result.json_path is None
+    assert result.provenance_path is None
 
     calls.clear()
     result = run_canonical_at_benchmark_matrix(suite="field3d", skip_if_missing_at=False)
@@ -298,6 +410,7 @@ def test_run_canonical_at_benchmark_matrix_can_run_one_suite_without_outputs(mon
     assert result.rows == ({"case": "field3d-only"},)
     assert result.csv_path is None
     assert result.json_path is None
+    assert result.provenance_path is None
 
     calls.clear()
     result = run_canonical_at_benchmark_matrix(suite="bellhop3d", skip_if_missing_at=False)
@@ -633,6 +746,30 @@ def test_run_canonical_at_benchmark_matrix_skips_missing_at(monkeypatch, tmp_pat
     assert calls == ["postprocessing", "formats"]
     assert all(row["skipped"] for row in result.rows[:-184])
     assert all(row["passed"] for row in result.rows[-184:])
+
+
+def test_run_canonical_kraken_matrix_skips_when_krakenc_is_missing(monkeypatch, tmp_path):
+    class PartialExternalSolver:
+        bin_path = tmp_path / "partial-at-bin"
+
+        def __init__(self, config, bin_path=None):
+            pass
+
+        def is_available(self, exe_name):
+            return exe_name in {"kraken", "field"}
+
+    monkeypatch.setattr(runner_module, "ExternalSolver", PartialExternalSolver)
+
+    result = run_canonical_at_benchmark_matrix(
+        suite="kraken",
+        output_dir=tmp_path,
+        write_csv=False,
+        write_json=False,
+    )
+
+    assert len(result.rows) == 22
+    assert all(row["skipped"] for row in result.rows)
+    assert all("krakenc" in row["failures"] for row in result.rows)
 
 
 def test_benchmark_runner_cli_forwards_options(monkeypatch, tmp_path, capsys):

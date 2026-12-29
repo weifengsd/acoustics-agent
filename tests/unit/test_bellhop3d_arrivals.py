@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from pyacoustics.postprocessing.delay_and_sum import read_arrivals_ascii
 from pyacoustics.schema import (
@@ -13,6 +14,7 @@ from pyacoustics.schema import (
     SSPModel,
 )
 from pyacoustics.simulation import Simulation
+from pyacoustics.solvers.bellhop3d.core import PyBellhop3D
 from pyacoustics.solvers.bellhop3d.arrivals import (
     Bellhop3DArrival,
     _append_arrival_at_style,
@@ -80,6 +82,38 @@ def test_compute_arrival_grid_3d_extracts_direct_path():
     assert np.array_equal(record.num_bottom_bounces, [0])
 
 
+def test_arrivals_use_configured_bearings_without_explicit_override():
+    config=_direct_3d_arrival_config()
+    config.solver.azimuth_angles=(90.,90.)
+    config.solver.box_x=100.
+    config.solver.box_y=1200.
+    config.solver.receiver_bearings=[90.]
+    configured=compute_arrival_grid_3d(config)
+    explicit=compute_arrival_grid_3d(config,receiver_bearings=np.array([90.]))
+    np.testing.assert_array_equal(configured.receiver_bearings,[90.])
+    assert configured.arrivals[0,0,0,0].count==1
+    np.testing.assert_allclose(configured.arrivals[0,0,0,0].delays,explicit.arrivals[0,0,0,0].delays)
+
+
+@pytest.mark.parametrize("name,value",[("receiver_ranges",[]),("receiver_ranges",[-1.]),
+    ("receiver_depths",[[100.]]),("receiver_bearings",[float("nan")]),("source_depths",[]),
+    ("source_x",[float("inf")]),("source_y",[])])
+def test_arrival_coordinates_are_validated_before_tracing(name,value,monkeypatch):
+    monkeypatch.setattr(PyBellhop3D,"run_ray_tracing",lambda *a,**k:pytest.fail("invalid input reached tracing"))
+    with pytest.raises(ValueError,match=name):
+        compute_arrival_grid_3d(_direct_3d_arrival_config(),**{name:np.asarray(value)})
+
+
+def test_pybellhop3d_applies_source_beam_pattern_at_launch():
+    config = _direct_3d_arrival_config()
+    config.geometry.source.beam_pattern = [(-10.0, -20.0), (10.0, 0.0)]
+    config.solver.elevation_angles = (-10.0, 10.0)
+    config.solver.num_elevation_beams = 3
+
+    rays = PyBellhop3D(config).run_ray_tracing()
+    np.testing.assert_allclose([abs(ray[7][0]) for ray in rays], [0.1, 0.55, 1.0])
+
+
 def test_simulation_writes_native_bellhop3d_arrivals_ascii(tmp_path):
     sim = Simulation(_direct_3d_arrival_config())
 
@@ -144,6 +178,23 @@ def test_compute_arrival_grid_3d_traces_source_xy_blocks(tmp_path):
     np.testing.assert_allclose(parsed.source_y, data.source_y)
     assert parsed.arrivals[0, 0, 0, 0, 0, 0].count == 1
     assert parsed.arrivals[0, 0, 0, 0, 1, 0].count == 1
+
+
+def test_at_receiver_range_owns_oblique_projection_outside_segment():
+    kwargs = dict(
+        receiver_x=9., receiver_y=0., receiver_z=15.,
+        x_path=np.array([0., 10.]), y_path=np.zeros(2), z_path=np.array([0., 10.]),
+        q11_path=np.array([1., 100.]), q22_path=np.array([1., 100.]),
+        q12_path=np.zeros(2), q21_path=np.zeros(2), amp_path=np.ones(2),
+        tau_path=np.array([0., .01]), kmah_path=np.zeros(2), c_path=np.full(2, 1500.),
+        phi_path=np.zeros(2), launch_elev_deg=45., launch_azim_deg=0.,
+        num_top_bounces=0, num_bottom_bounces=0, tolerance_m=.1, c_src=1500.,
+        d_elev=.1, d_azim=.1,
+    )
+    assert _nearest_segment_arrival(**kwargs) is None
+    arrival = _nearest_segment_arrival(**kwargs, at_receiver_grid=True)
+    assert arrival is not None
+    assert arrival.delay.real > .01
 
 
 def test_nearest_segment_arrival_uses_at_segment_endpoint_amplitude():

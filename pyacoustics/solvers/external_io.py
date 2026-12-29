@@ -2,8 +2,12 @@ import numpy as np
 import struct
 import os
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+
+from pyacoustics.solvers.source_pattern import enable_source_beam_pattern_option, source_beam_pattern_arrays, source_beam_pattern_amplitudes
+from pyacoustics.solvers.attenuation import grain_size_to_geoacoustic,validate_volume_absorption_settings
 
 
 @dataclass(frozen=True)
@@ -173,6 +177,15 @@ class ATSourceBeamPattern:
     levels_db: np.ndarray
 
 
+def _source_beam_pattern_from_config(config):
+    pattern = getattr(config.geometry.source, "beam_pattern", None)
+    if pattern is None:
+        return None
+    source_beam_pattern_arrays(pattern)
+    values = np.asarray(pattern, dtype=np.float64)
+    return ATSourceBeamPattern(angles_deg=values[:, 0], levels_db=values[:, 1])
+
+
 @dataclass(frozen=True)
 class ATEnvSummary:
     """Lightweight metadata parsed from an AT ``.env`` file."""
@@ -305,6 +318,19 @@ class ATShadeData:
     selected_frequency_index: int = 0
     selected_source_x_index: int = 0
     selected_source_y_index: int = 0
+
+
+@dataclass(frozen=True)
+class ATKrakenModeSet:
+    """One frequency-specific mode set stored in an AT Kraken ``.mod`` file."""
+
+    frequency_hz: float
+    modes: np.ndarray
+    z_bins_m: np.ndarray
+    wavenumbers_1pm: np.ndarray
+    top_halfspace: dict | None = None
+    bottom_halfspace: dict | None = None
+    model_family: str | None = None
 
 
 @dataclass(frozen=True)
@@ -446,8 +472,8 @@ def _numeric_tokens(path):
 def _value_or_default(value, default):
     return default if value is None else value
 
-def _format_at_values(values):
-    return " ".join(f"{float(value):.9g}" for value in values) + " /"
+def _format_at_values(values, *, precision=9):
+    return " ".join(format(float(value), f".{precision}g") for value in values) + " /"
 
 def _format_at_int_values(values):
     return ", ".join(str(int(value)) for value in values)
@@ -467,12 +493,40 @@ def _field_grid_count_and_values(values, *, scale=1.0, interpolated_count=1001):
         return interpolated_count, [float(values[0]), float(values[-1])]
     return int(values.size), values.tolist()
 
-def generate_at_field_flp(config, flp_file_path):
+
+def field_source_pattern_guard(pattern):
+    """Preserve 0..90 degree amplitudes while avoiding AT interp1 end loops."""
+    if pattern is None:
+        return None
+    angles, _ = source_beam_pattern_arrays(pattern)
+    levels = np.asarray(pattern.levels_db, dtype=float)
+    for endpoint, prepend in [(0., True), (90., False)]:
+        if (prepend and angles[0] > endpoint) or (not prepend and angles[-1] < endpoint):
+            amplitude = float(source_beam_pattern_amplitudes(pattern, [endpoint])[0])
+            if not np.isfinite(amplitude) or amplitude <= 0:
+                raise ValueError("AT Field source pattern needs positive extrapolated amplitudes at 0 and 90 degrees")
+            level = 20*np.log10(amplitude)
+            angles = np.concatenate(([endpoint], angles)) if prepend else np.concatenate((angles, [endpoint]))
+            levels = np.concatenate(([level], levels)) if prepend else np.concatenate((levels, [level]))
+    if angles.size > 2 and angles[-2] < 90:
+        guard = max(180., float(angles[-1])+90.)
+        angles = np.concatenate((angles, [guard]))
+        levels = np.concatenate((levels, [levels[-1]]))
+    return ATSourceBeamPattern(angles, levels)
+
+def generate_at_field_flp(config, flp_file_path, *, literal_receiver_grid=False):
+    flp_file_path = Path(flp_file_path)
     max_modes = int(_value_or_default(getattr(config.solver, "max_modes", None), 9999))
     field_option = str(_value_or_default(getattr(config.solver, "field_option", None), "RA")).strip().strip("'\"")
     if not field_option:
         raise ValueError("AT Field .flp option must be non-empty")
+    source_pattern = _source_beam_pattern_from_config(config)
+    field_option = enable_source_beam_pattern_option(field_option, source_pattern)
+    if not _is_field3d_option(field_option):
+        source_pattern = field_source_pattern_guard(source_pattern)
     if _is_field3d_option(field_option):
+        if literal_receiver_grid:
+            raise ValueError("literal_receiver_grid is currently defined only for 2D Field")
         source_x = getattr(config.geometry.source, "x", None)
         source_y = getattr(config.geometry.source, "y", None)
         source_x_km = np.asarray(source_x if source_x is not None else [0.0], dtype=np.float64) / 1000.0
@@ -486,10 +540,7 @@ def generate_at_field_flp(config, flp_file_path):
         if node_x.size != node_y.size or node_x.size != len(node_env_files):
             raise ValueError("AT Field3D node x/y coordinates and environment files must have the same length")
 
-        rr_count, rr_values = _field_grid_count_and_values(
-            config.geometry.receivers.ranges,
-            scale=1.0 / 1000.0,
-        )
+        rr_count, rr_values = _field_grid_count_and_values(config.geometry.receivers.ranges, scale=1.0/1000.0)
         rd_count, rd_values = _field_grid_count_and_values(config.geometry.receivers.depths)
         theta_count, theta_values = _field_grid_count_and_values(receiver_thetas)
 
@@ -522,8 +573,11 @@ def generate_at_field_flp(config, flp_file_path):
         if epmult is not None:
             out += _format_at_values([epmult]) + "\n"
         with open(flp_file_path, 'w') as f: f.write(out)
+        if source_pattern is not None:
+            write_at_source_beam_pattern(flp_file_path.with_suffix(".sbp"), source_pattern)
         return
 
+    format_vector = lambda values: _format_at_values(values, precision=17 if literal_receiver_grid else 9)
     profile_ranges = getattr(config.solver, "field_profile_ranges_km", None)
     if profile_ranges is None:
         out = f"'/'\n'{field_option}'\n{max_modes}\n1\n"
@@ -533,19 +587,21 @@ def generate_at_field_flp(config, flp_file_path):
         if profile_values.size == 0:
             raise ValueError("AT Field profile ranges require at least one value")
         out = f"'/'\n'{field_option}'\n{max_modes}\n{profile_values.size}\n"
-        out += _format_at_values(profile_values) + "\n"
+        out += format_vector(profile_values) + "\n"
     rr_count, rr_values = _field_grid_count_and_values(
         config.geometry.receivers.ranges,
         scale=1.0 / 1000.0,
+        interpolated_count=2 if literal_receiver_grid else 1001,
     )
     out += f"{rr_count}\n"
-    out += _format_at_values(rr_values) + "\n"
+    out += format_vector(rr_values) + "\n"
     src_depths = config.geometry.source.depths
     out += f"{len(src_depths)}\n"
-    out += _format_at_values(src_depths) + "\n"
-    rd_count, rd_values = _field_grid_count_and_values(config.geometry.receivers.depths)
+    out += format_vector(src_depths) + "\n"
+    rd_count, rd_values = _field_grid_count_and_values(config.geometry.receivers.depths,
+                                                     interpolated_count=2 if literal_receiver_grid else 1001)
     out += f"{rd_count}\n"
-    out += _format_at_values(rd_values) + "\n"
+    out += format_vector(rd_values) + "\n"
     offsets = getattr(config.solver, "field_receiver_range_offsets_m", None)
     if offsets is None:
         offset_count = rd_count
@@ -567,8 +623,10 @@ def generate_at_field_flp(config, flp_file_path):
                 "or the expanded Field receiver-depth grid count"
             )
     out += f"{offset_count}\n"
-    out += _format_at_values(offset_values) + "\n"
+    out += format_vector(offset_values) + "\n"
     with open(flp_file_path, 'w') as f: f.write(out)
+    if source_pattern is not None:
+        write_at_source_beam_pattern(flp_file_path.with_suffix(".sbp"), source_pattern)
 
 def write_at_field_flp(flp, flp_file_path):
     """Write a parsed :class:`ATFieldFLP` back to AT ``.flp`` text."""
@@ -838,7 +896,27 @@ def read_at_field_flp(flp_file_path):
         epmult=epmult,
     )
 
-def generate_at_kraken_env(config, env_file_path):
+def kraken_frequencies_hz(config):
+    """Validate the full requested sequence before any AT execution."""
+    configured = getattr(config.solver, "frequencies_hz", None)
+    values = np.asarray([config.frequency] if configured is None else configured, dtype=np.float64)
+    if values.ndim != 1 or values.size == 0:
+        raise ValueError("Kraken frequencies_hz must be a non-empty one-dimensional sequence")
+    if values.size > 1000:
+        raise ValueError("AT Kraken supports at most 1000 frequencies per mode file")
+    if not np.isfinite(values).all() or np.any(values <= 0):
+        raise ValueError("Kraken frequencies_hz must contain only finite positive values")
+    if np.unique(values).size != values.size:
+        raise ValueError("Kraken frequencies_hz must not contain duplicates")
+    return values
+
+
+def _generate_at_kraken_env_block(config, env_file_path):
+    """Return one AT Kraken environment profile and write its sidecars."""
+    unit=config.environment.attenuation_units
+    if unit not in {"N","M","F","W","Q","L"}:
+        raise ValueError("Kraken attenuation_units must be N, M, F, W, Q or L")
+    validate_volume_absorption_settings(config.environment)
     surface = config.environment.surface
     top_reflection = getattr(surface, "reflection_table", None)
     if top_reflection is not None:
@@ -850,18 +928,67 @@ def generate_at_kraken_env(config, env_file_path):
         )
     elif surface.type == "rigid":
         top_opt = "R"
+    elif surface.type == "acousto-elastic":
+        top_opt = "A"
     else:
         top_opt = "V"
     ssp_type = getattr(config.environment.ssp, "type", "c-linear")
-    ssp_opt = {"spline": "S", "n2-linear": "N"}.get(ssp_type, "C")
-    out = f"'{config.project}'\n{config.frequency}\n1\n'{ssp_opt}{top_opt}W'\n"
+    kraken_ssp_options = {"c-linear": "C", "spline": "S", "pchip": "P", "n2-linear": "N"}
+    if ssp_type not in kraken_ssp_options:
+        raise ValueError(f"Unsupported Kraken SSP type for AT export: {ssp_type}")
+    ssp_opt = kraken_ssp_options[ssp_type]
+    frequencies_hz = kraken_frequencies_hz(config)
+    nominal_frequency = float(frequencies_hz[0])
+    volume_option={None:" ","thorp":"T","francois-garrison":"F"}[config.environment.absorption_model]
+    top_option=f"{ssp_opt}{top_opt}{unit}{volume_option} B" if frequencies_hz.size>1 else f"{ssp_opt}{top_opt}{unit}{volume_option}".rstrip()
+    points = config.environment.ssp.data
+    spans = [(0, len(points) - 1)]
+    if getattr(config.solver, "acoustic_media_model", "auto") != "single":
+        spans = []
+        for index in range(len(points) - 1):
+            rho = _value_or_default(points[index].density, 1.0)
+            if spans and np.isclose(_value_or_default(points[spans[-1][0]].density, 1.0), rho):
+                spans[-1] = (spans[-1][0], index + 1)
+            else:
+                spans.append((index, index + 1))
+        if not spans:
+            spans = [(0, len(points) - 1)]
+    if len(spans) > 1 and ssp_type in ("spline", "pchip"):
+        raise NotImplementedError(
+            "AT Kraken multi-medium spline/PCHIP export would change the global SSP interpolation; "
+            "use c-linear/n2-linear or explicitly request acoustic_media_model='single'"
+        )
+    out = f"'{config.project}'\n{nominal_frequency}\n{len(spans)}\n'{top_option}'\n"
+    if config.environment.absorption_model=="francois-garrison":
+        env=config.environment
+        out+=f"{env.absorption_temperature_c} {env.absorption_salinity_psu} {env.absorption_ph} {env.absorption_depth_m} /\n"
+    if top_opt == "A":
+        top_depth = _value_or_default(getattr(surface, "depth", None), 0.0)
+        top_c_p = _value_or_default(getattr(surface, "c_p", None), 1600.0)
+        top_c_s = _value_or_default(getattr(surface, "c_s", None), 0.0)
+        top_rho = _value_or_default(getattr(surface, "density", None), 1.0)
+        top_alpha_p = _value_or_default(getattr(surface, "attenuation_p", None), 0.0)
+        top_alpha_s = _value_or_default(getattr(surface, "attenuation_s", None), 0.0)
+        out += f"{top_depth} {top_c_p} {top_c_s} {top_rho} {top_alpha_p} {top_alpha_s} /\n"
     z_bottom = config.environment.bottom.depth or config.environment.ssp.data[-1].depth
-    n_mesh_points = int(_value_or_default(getattr(config.solver, "n_mesh_points", None), 0))
-    out += f"{n_mesh_points} 0.0 {z_bottom}\n"
-    for p in config.environment.ssp.data:
-        rho = p.density if hasattr(p, 'density') and p.density else 1.0
-        alpha = p.attenuation if hasattr(p, 'attenuation') and p.attenuation else 0.0
-        out += f"  {p.depth} {p.c} 0.0 {rho} {alpha} 0.0 /\n"
+    n_mesh_points = _value_or_default(getattr(config.solver, "n_mesh_points", None), 0)
+    if (not isinstance(n_mesh_points, (int, np.integer))
+            or isinstance(n_mesh_points, (bool, np.bool_)) or n_mesh_points < 0):
+        raise ValueError("Kraken export n_mesh_points must be a non-negative integer")
+    medium_bottoms = [z_bottom if end == len(points) - 1 else points[end].depth
+                      for _, end in spans]
+    medium_counts = np.zeros(len(spans), dtype=np.int64)
+    if n_mesh_points > 0:
+        from pyacoustics.solvers.kraken.mesh import allocate_acoustic_intervals
+        # Export the same total budget and per-medium allocation as native.
+        boundaries = [points[0].depth, *medium_bottoms]
+        medium_counts = allocate_acoustic_intervals(boundaries, n_mesh_points)
+    for (start, end), medium_bottom, medium_mesh in zip(spans, medium_bottoms, medium_counts):
+        out += f"{medium_mesh} 0.0 {medium_bottom}\n"
+        for p in points[start:end + 1]:
+            rho = _value_or_default(p.density, 1.0)
+            alpha = _value_or_default(p.attenuation, 0.0)
+            out += f"  {p.depth} {p.c} 0.0 {rho} {alpha} 0.0 /\n"
     bot_bc = config.environment.bottom.type
     if getattr(config.environment.bottom, "reflection_table", None) is not None:
         bot_opt = "F"
@@ -896,7 +1023,91 @@ def generate_at_kraken_env(config, env_file_path):
     rd_count, rd_values = _field_grid_count_and_values(rd_vec)
     out += f"{rd_count}\n"
     out += _format_at_values(rd_values) + "\n"
-    with open(env_file_path, 'w') as f: f.write(out)
+    if frequencies_hz.size > 1:
+        out += f"{frequencies_hz.size}\n"
+        out += " ".join(format(float(value), ".17g") for value in frequencies_hz) + " /\n"
+    return out
+
+
+def generate_at_kraken_env(config, env_file_path):
+    """Write one or more sequential AT Kraken environment profiles.
+
+    AT Kraken consumes consecutive profile blocks from one ``.env`` and
+    writes matching mode-set headers to its ``.mod`` output.  Multiple blocks
+    are used by Field's adiabatic or coupled range-dependent options.  Native
+    adiabatic support accepts the same ordered profile contract.
+    """
+
+    path = Path(env_file_path)
+    environments = getattr(config.solver, "field_profile_environments", None) or []
+    ranges = getattr(config.solver, "field_profile_ranges_km", None) or []
+    if not environments:
+        path.write_text(_generate_at_kraken_env_block(config, path))
+        return
+    if len(environments) != len(ranges) or len(environments) < 2:
+        raise ValueError("Kraken profile environments must match at least two Field profile ranges")
+    profile_ranges = np.asarray(ranges, dtype=np.float64)
+    if not np.isfinite(profile_ranges).all() or profile_ranges[0] != 0.0 or np.any(np.diff(profile_ranges) <= 0.0):
+        raise ValueError("Kraken profile ranges must start at 0 km and be strictly increasing")
+    for environment in environments[1:]:
+        if (
+            getattr(environment.surface, "reflection_table", None) is not None
+            or getattr(environment.bottom, "reflection_table", None) is not None
+        ):
+            raise NotImplementedError(
+                "AT Kraken sequential profile export currently supports reflection tables only on the first profile"
+            )
+
+    blocks = []
+    field_option = str(getattr(config.solver, "field_option", "RA") or "RA").strip().strip("'\"").upper().ljust(4)
+    coupled_bottom_depths = [
+        float(environment.bottom.depth or environment.ssp.data[-1].depth)
+        for environment in environments
+    ]
+    max_coupled_depth = max(coupled_bottom_depths)
+    source_depths = np.asarray(config.geometry.source.depths, dtype=np.float64)
+    coupled_tabulation_depths = [
+        np.unique(
+            np.concatenate(
+                (np.linspace(0.0, bottom_depth, 401), source_depths)
+            )
+        )
+        for bottom_depth in coupled_bottom_depths
+    ]
+    max_tabulation_count = max(depths.size for depths in coupled_tabulation_depths)
+    for profile_index, (bottom_depth, depths) in enumerate(
+        zip(coupled_bottom_depths, coupled_tabulation_depths)
+    ):
+        # KRAKEN's direct-access record length is fixed by the first profile.
+        # Pad shorter tables with interior points so every profile writes an
+        # identically sized mode vector after source depths are merged.
+        pad_count = max_tabulation_count - depths.size
+        if pad_count:
+            padding = bottom_depth * (
+                1.0 - np.arange(1, pad_count + 1, dtype=np.float64) / (1000.0 * max_tabulation_count)
+            )
+            coupled_tabulation_depths[profile_index] = np.unique(np.concatenate((depths, padding)))
+    for profile_index, environment in enumerate(environments):
+        profile_config = deepcopy(config)
+        profile_config.project = f"{config.project} profile {profile_index + 1}"
+        profile_config.environment = deepcopy(environment)
+        profile_config.solver.field_profile_ranges_km = None
+        profile_config.solver.field_profile_environments = None
+        if field_option[1] == "C":
+            # EvaluateCM requires each sequential mode table to span that
+            # profile's full water column, which may differ with range. AT's
+            # direct-access .mod records cannot grow between profiles, so the
+            # earlier/shallow profiles receive enough mesh points to reserve
+            # the record size required by the deepest profile.
+            bottom_depth = coupled_bottom_depths[profile_index]
+            profile_config.geometry.receivers.depths = coupled_tabulation_depths[profile_index].tolist()
+            base_mesh = int(_value_or_default(getattr(config.solver, "n_mesh_points", None), 0))
+            if base_mesh > 0:
+                profile_config.solver.n_mesh_points = int(
+                    np.ceil(base_mesh * max_coupled_depth / float(bottom_depth))
+                )
+        blocks.append(_generate_at_kraken_env_block(profile_config, path))
+    path.write_text("\n".join(blocks))
 
 def _format_bellhop_run_type(config, run_type):
     run_type_text = str(run_type).strip().strip("'\"")
@@ -904,18 +1115,22 @@ def _format_bellhop_run_type(config, run_type):
     source_type = getattr(config.solver, "source_type", "point")
     receiver_grid = getattr(config.solver, "receiver_grid", "rectilinear")
     beam_displacement = getattr(config.solver, "beam_displacement", "none")
+    source_pattern = _source_beam_pattern_from_config(config)
     beam_type_map = {
         "geometric_hat": "G",
         "geometric_gaussian": "B",
         "simple_gaussian": "S",
         "geometric_hat_ray_centered": "g",
         "geometric_gaussian_ray_centered": "b",
+        "cerveny_cartesian": "C",
+        "cerveny_ray_centered": "R",
     }
     if (
         beam_type == "default"
         and source_type != "line"
         and receiver_grid != "irregular"
         and beam_displacement != "seongil"
+        and source_pattern is None
     ):
         return run_type_text
     chars = list(run_type_text.ljust(7))
@@ -923,6 +1138,8 @@ def _format_bellhop_run_type(config, run_type):
         if beam_type not in beam_type_map:
             raise ValueError(f"Unsupported Bellhop beam_type: {beam_type}")
         chars[1] = beam_type_map[beam_type]
+    if source_pattern is not None:
+        chars[2] = "*"
     if source_type == "line":
         chars[3] = "X"
     if receiver_grid == "irregular":
@@ -932,16 +1149,27 @@ def _format_bellhop_run_type(config, run_type):
         chars[6] = " "
     return "".join(chars)
 
-def generate_at_bellhop_env(config, env_file_path, run_type="R"):
+def generate_at_bellhop_env(config, env_file_path, run_type="R", *, trace_range_m=None):
+    if trace_range_m is not None and (isinstance(trace_range_m, (bool, np.bool_))
+            or not np.isfinite(trace_range_m) or trace_range_m <= 0):
+        raise ValueError("Bellhop trace_range_m must be finite and positive")
+    if config.geometry.receivers.bearings_deg is not None:
+        raise ValueError("2D Bellhop ENV does not consume receiver bearings")
     env_file_path = Path(env_file_path)
+    source_pattern = _source_beam_pattern_from_config(config)
     out = f"'{config.project}'\n{config.frequency}\n1\n"
     ssp_type = config.environment.ssp.type
-    if ssp_type == "spline":
-        opt1 = "S"
-    elif ssp_type == "quad-2d":
-        opt1 = "Q"
-    else:
-        opt1 = "C"
+    bellhop_ssp_options = {
+        "c-linear": "C",
+        "spline": "S",
+        "pchip": "P",
+        "n2-linear": "N",
+        "quad-2d": "Q",
+        "analytic": "A",
+    }
+    if ssp_type not in bellhop_ssp_options:
+        raise ValueError(f"Unsupported Bellhop 2D SSP type for AT export: {ssp_type}")
+    opt1 = bellhop_ssp_options[ssp_type]
     top_altimetry = getattr(config.environment.surface, "altimetry", None)
     bottom_bathymetry = getattr(config.environment.bottom, "bathymetry", None)
     surface = config.environment.surface
@@ -953,10 +1181,38 @@ def generate_at_bellhop_env(config, env_file_path, run_type="R"):
         top_bc = "R"
     elif surface.type == "acousto-elastic":
         top_bc = "A"
+    elif surface.type == "grain-size":
+        if surface.grain_size_phi is None:
+            raise ValueError("Bellhop 2D grain-size surface requires grain_size_phi")
+        grain_size_to_geoacoustic(surface.grain_size_phi)
+        if surface.altimetry_geoacoustics:
+            raise ValueError("Bellhop 2D grain-size surface cannot mix five-column altimetry geoacoustics")
+        top_bc = "G"
     else:
         top_bc = "V"
-    top_profile_opt = " *" if top_altimetry else ""
-    out += f"'{opt1}{top_bc}W{top_profile_opt}'\n"
+    attenuation_unit = str(getattr(config.environment, "attenuation_units", "W")).upper()
+    if attenuation_unit not in {"N", "F", "M", "W", "Q", "L"}:
+        raise ValueError(f"Unsupported Bellhop attenuation unit: {attenuation_unit}")
+    absorption_model = getattr(config.environment, "absorption_model", None)
+    volume_option = {None: " ", "thorp": "T", "francois-garrison": "F"}.get(absorption_model)
+    if volume_option is None:
+        raise ValueError(f"Unsupported Bellhop volume absorption model: {absorption_model}")
+    top_option = f"{opt1}{top_bc}{attenuation_unit}"
+    if volume_option != " ":
+        top_option += volume_option
+    elif ssp_type == "analytic":
+        # Keep the explicit fourth blank used by AT's analytic SSP fixtures.
+        top_option += " "
+    if top_altimetry:
+        top_option += " *"
+    out += f"'{top_option}'\n"
+    if absorption_model == "francois-garrison":
+        out += (
+            f"{float(getattr(config.environment, 'absorption_temperature_c', 20.0))} "
+            f"{float(getattr(config.environment, 'absorption_salinity_psu', 35.0))} "
+            f"{float(getattr(config.environment, 'absorption_ph', 8.0))} "
+            f"{float(getattr(config.environment, 'absorption_depth_m', 0.0))}\n"
+        )
     if top_bc == "A":
         surf_z = _value_or_default(getattr(surface, "depth", None), 0.0)
         surf_c = _value_or_default(getattr(surface, "c_p", None), 1600.0)
@@ -965,11 +1221,16 @@ def generate_at_bellhop_env(config, env_file_path, run_type="R"):
         surf_alpha = _value_or_default(getattr(surface, "attenuation_p", None), 0.0)
         surf_alpha_s = _value_or_default(getattr(surface, "attenuation_s", None), 0.0)
         out += f"{surf_z} {surf_c} {surf_c_s} {surf_rho} {surf_alpha} {surf_alpha_s} /\n"
+    elif top_bc == "G":
+        surf_z = _value_or_default(getattr(surface, "depth", None), 0.0)
+        out += f"{surf_z} {float(surface.grain_size_phi)} /\n"
     depths = [d.depth for d in config.environment.ssp.data]
     cs = [d.c for d in config.environment.ssp.data]
     z_bottom = config.environment.bottom.depth
     out += f"{len(depths)} 0.0 {z_bottom}\n"
-    for d, c in zip(depths, cs): out += f"  {d} {c} /\n"
+    if ssp_type != "analytic":
+        for layer in config.environment.ssp.data:
+            out += f"  {layer.depth} {layer.c} 0.0 {layer.density} {layer.attenuation} 0.0 /\n"
     bottom_profile_opt = "~" if bottom_bathymetry else ""
     bottom = config.environment.bottom
     if bottom_reflection is not None:
@@ -978,6 +1239,13 @@ def generate_at_bellhop_env(config, env_file_path, run_type="R"):
         bot_opt = "V"
     elif bottom.type == "rigid":
         bot_opt = "R"
+    elif bottom.type == "grain-size":
+        if bottom.grain_size_phi is None:
+            raise ValueError("Bellhop 2D grain-size bottom requires grain_size_phi")
+        grain_size_to_geoacoustic(bottom.grain_size_phi)
+        if bottom.bathymetry_geoacoustics:
+            raise ValueError("Bellhop 2D grain-size bottom cannot mix five-column bathymetry geoacoustics")
+        bot_opt = "G"
     else:
         bot_opt = "A"
     bottom_roughness = _value_or_default(getattr(bottom, "rms_roughness_m", None), 0.0)
@@ -989,6 +1257,8 @@ def generate_at_bellhop_env(config, env_file_path, run_type="R"):
     bot_alpha_s = _value_or_default(getattr(bottom, 'attenuation_s', None), 0.0)
     if bot_opt == "A":
         out += f"{z_bottom} {bot_c} {bot_c_s} {bot_rho} {bot_alpha} {bot_alpha_s} /\n"
+    elif bot_opt == "G":
+        out += f"{z_bottom} {float(bottom.grain_size_phi)} /\n"
     src_depths = config.geometry.source.depths
     out += f"{len(src_depths)}\n"
     out += " ".join(map(str, src_depths)) + " /\n"
@@ -1007,7 +1277,29 @@ def generate_at_bellhop_env(config, env_file_path, run_type="R"):
     angles = config.solver.angles
     out += f"{angles[0]} {angles[1]} /\n"
     step = config.solver.step_size if config.solver.step_size > 0 else 0.0
-    out += f"{step} {z_bottom*1.2} {max(rr_vec)*1.1}\n"
+    trace_range_km = max(rr_vec)*1.1 if trace_range_m is None else float(trace_range_m)/1000.
+    out += f"{step} {z_bottom*1.2} {trace_range_km}\n"
+    if getattr(config.solver, "beam_type", "default") in {"cerveny_cartesian", "cerveny_ray_centered"}:
+        width = str(getattr(config.solver, "cerveny_width", "M")).upper()
+        curvature = str(getattr(config.solver, "cerveny_curvature", "S")).upper()
+        component = str(getattr(config.solver, "cerveny_component", "P")).upper()
+        image_count = int(getattr(config.solver, "cerveny_num_images", 1))
+        beam_window = int(getattr(config.solver, "cerveny_beam_window", 5))
+        if width not in {"F", "M", "W"}:
+            raise ValueError("Cerveny beam width must be one of 'F', 'M', or 'W'")
+        if curvature not in {"D", "S", "Z"}:
+            raise ValueError("Cerveny curvature must be one of 'D', 'S', or 'Z'")
+        if component not in {"P", "V", "H"}:
+            raise ValueError("Cerveny component must be one of 'P', 'V', or 'H'")
+        if image_count < 1 or image_count > 3:
+            raise ValueError("Cerveny image count must be between 1 and 3")
+        if beam_window < 1:
+            raise ValueError("Cerveny beam window must be positive")
+        out += (
+            f"'{width}{curvature}' {float(getattr(config.solver, 'cerveny_epsilon_multiplier', 1.0))} "
+            f"{float(getattr(config.solver, 'cerveny_loop_range_km', 25.0))}\n"
+        )
+        out += f"{image_count} {beam_window} '{component}'\n"
     with open(env_file_path, 'w') as f: f.write(out)
 
     if top_altimetry:
@@ -1048,18 +1340,36 @@ def generate_at_bellhop_env(config, env_file_path, run_type="R"):
         if len(ssp_matrix) != len(config.environment.ssp.data):
             raise ValueError("Bellhop quad-2d c_matrix row count must match SSP depth points")
         write_at_ssp2d(env_file_path.with_suffix(".ssp"), ssp_ranges, ssp_matrix)
+    if source_pattern is not None:
+        write_at_source_beam_pattern(env_file_path.with_suffix(".sbp"), source_pattern)
 
-def generate_at_bellhop3d_env(config, env_file_path, run_type="C"):
+def generate_at_bellhop3d_env(config, env_file_path, run_type="C", *, sidecar_precision=9):
     """Write a Bellhop3D AT ``.env`` file from the native config model.
 
     Source ``x``/``y`` coordinates are stored in meters in ``SourceModel`` and
     converted to the kilometers expected by AT Bellhop3D.
     """
+    sidecar_precision = _at_numeric_precision(sidecar_precision)
     env_file_path = Path(env_file_path)
-    opt1 = 'S' if config.environment.ssp.type == 'spline' else 'C'
+    source_pattern = _source_beam_pattern_from_config(config)
+    ssp_type = config.environment.ssp.type
+    bellhop3d_ssp_options = {
+        "c-linear": "C",
+        "spline": "S",
+        "pchip": "P",
+        "n2-linear": "N",
+        "hexahedral-3d": "H",
+    }
+    if ssp_type not in bellhop3d_ssp_options:
+        raise ValueError(f"Unsupported Bellhop3D SSP type for AT export: {ssp_type}")
+    opt1 = bellhop3d_ssp_options[ssp_type]
     top_altimetry = getattr(config.environment.surface, "altimetry", None)
+    top_altimetry_3d = getattr(config.environment.surface, "altimetry_3d", None)
     bottom_bathymetry = getattr(config.environment.bottom, "bathymetry", None)
     bottom_bathymetry_3d = getattr(config.environment.bottom, "bathymetry_3d", None)
+    if bottom_bathymetry_3d is not None:
+        from .bellhop3d.material import province_materials
+        province_materials(bottom_bathymetry_3d, config.environment.bottom.type)
     surface = config.environment.surface
     top_reflection = getattr(surface, "reflection_table", None)
     bottom_reflection = getattr(config.environment.bottom, "reflection_table", None)
@@ -1071,23 +1381,33 @@ def generate_at_bellhop3d_env(config, env_file_path, run_type="C"):
         top_bc = "A"
     else:
         top_bc = "V"
-    top_profile_opt = " *" if top_altimetry else ""
+    attenuation_unit = str(getattr(config.environment, "attenuation_units", "W")).upper()
+    if attenuation_unit not in {"N", "F", "M", "W", "Q", "L"}:
+        raise ValueError(f"Unsupported Bellhop3D attenuation unit: {attenuation_unit}")
+    absorption_model = getattr(config.environment, "absorption_model", None)
+    volume_option = {None: " ", "thorp": "T", "francois-garrison": "F"}.get(absorption_model)
+    if volume_option is None:
+        raise ValueError(f"Unsupported Bellhop3D volume absorption model: {absorption_model}")
+    top_profile_opt = " *" if top_altimetry or top_altimetry_3d else ""
     out = f"'{config.project}'\n{config.frequency}\n1\n"
-    out += f"'{opt1}{top_bc}W{top_profile_opt}'\n"
+    volume_flag = volume_option if volume_option != " " else ""
+    out += f"'{opt1}{top_bc}{attenuation_unit}{volume_flag}{top_profile_opt}'\n"
+    if absorption_model == "francois-garrison":
+        out += (f"{config.environment.absorption_temperature_c} {config.environment.absorption_salinity_psu} "
+                f"{config.environment.absorption_ph} {config.environment.absorption_depth_m}\n")
     if top_bc == "A":
         surf_z = _value_or_default(getattr(surface, "depth", None), 0.0)
-        surf_c = _value_or_default(getattr(surface, "c_p", None), 1600.0)
-        surf_c_s = _value_or_default(getattr(surface, "c_s", None), 0.0)
-        surf_rho = _value_or_default(getattr(surface, "density", None), 1.0)
-        surf_alpha = _value_or_default(getattr(surface, "attenuation_p", None), 0.0)
-        surf_alpha_s = _value_or_default(getattr(surface, "attenuation_s", None), 0.0)
+        from .bellhop3d.material import halfspace_material
+        material = halfspace_material(surface, "surface")
+        surf_c, surf_c_s, surf_rho = material["c_p"], material["c_s"], material["density"]
+        surf_alpha, surf_alpha_s = material["attenuation_p"], material["attenuation_s"]
         out += f"{surf_z} {surf_c} {surf_c_s} {surf_rho} {surf_alpha} {surf_alpha_s} /\n"
     depths = [d.depth for d in config.environment.ssp.data]
     cs = [d.c for d in config.environment.ssp.data]
     z_bottom = config.environment.bottom.depth or depths[-1]
     out += f"{len(depths)} 0.0 {z_bottom}\n"
-    for d, c in zip(depths, cs):
-        out += f"  {d} {c} /\n"
+    for layer in config.environment.ssp.data:
+        out += f"  {layer.depth} {layer.c} 0.0 {layer.density} {layer.attenuation} 0.0 /\n"
     bottom_profile_opt = "~" if bottom_bathymetry or bottom_bathymetry_3d else ""
     bottom = config.environment.bottom
     if bottom_reflection is not None:
@@ -1096,19 +1416,25 @@ def generate_at_bellhop3d_env(config, env_file_path, run_type="C"):
         bot_opt = "V"
     elif bottom.type == "rigid":
         bot_opt = "R"
+    elif bottom.type == "grain-size":
+        bot_opt = "G"
     else:
         bot_opt = "A"
     bottom_roughness = _value_or_default(getattr(bottom, "rms_roughness_m", None), 0.0)
     out += f"'{bot_opt}{bottom_profile_opt}' {bottom_roughness}\n"
     if bot_opt == "A":
-        bot_c = _value_or_default(getattr(bottom, 'c_p', None), 1600.0)
-        bot_c_s = _value_or_default(getattr(bottom, 'c_s', None), 0.0)
-        bot_rho = _value_or_default(getattr(bottom, 'density', None), 1.8)
-        bot_alpha = _value_or_default(getattr(bottom, 'attenuation_p', None), 0.5)
-        bot_alpha_s = _value_or_default(getattr(bottom, 'attenuation_s', None), 0.0)
+        from .bellhop3d.material import halfspace_material
+        material = halfspace_material(bottom, "bottom")
+        bot_c, bot_c_s, bot_rho = material["c_p"], material["c_s"], material["density"]
+        bot_alpha, bot_alpha_s = material["attenuation_p"], material["attenuation_s"]
         out += f"{z_bottom} {bot_c} {bot_c_s} {bot_rho} {bot_alpha} {bot_alpha_s} /\n"
-    source_x = np.asarray(config.geometry.source.x or [0.0], dtype=np.float64) / 1000.0
-    source_y = np.asarray(config.geometry.source.y or [0.0], dtype=np.float64) / 1000.0
+    elif bot_opt == "G":
+        if bottom.grain_size_phi is None:
+            raise ValueError("Bellhop3D grain-size bottom requires grain_size_phi")
+        grain_size_to_geoacoustic(bottom.grain_size_phi)
+        out += f"{z_bottom} {float(bottom.grain_size_phi)} /\n"
+    source_x = np.asarray([0.0] if config.geometry.source.x is None else config.geometry.source.x, dtype=np.float64) / 1000.0
+    source_y = np.asarray([0.0] if config.geometry.source.y is None else config.geometry.source.y, dtype=np.float64) / 1000.0
     src_depths = config.geometry.source.depths
     out += f"{len(source_x)}\n"
     out += " ".join(map(str, source_x)) + " /\n"
@@ -1122,10 +1448,24 @@ def generate_at_bellhop3d_env(config, env_file_path, run_type="C"):
     rr_vec = np.array(config.geometry.receivers.ranges, dtype=np.float64) / 1000.0
     out += f"{len(rr_vec)}\n"
     out += " ".join(map(str, rr_vec)) + " /\n"
-    bearings = getattr(config.solver, "receiver_bearings", None) or [0.0]
+    bearings = config.geometry.receivers.bearings_deg
+    legacy_bearings = getattr(config.solver, "receiver_bearings", None)
+    if bearings is not None and legacy_bearings is not None and not np.array_equal(bearings, legacy_bearings):
+        raise ValueError("Receiver bearings disagree with Bellhop3D receiver_bearings")
+    if bearings is None:
+        bearings = [0.] if legacy_bearings is None else legacy_bearings
+    bearing_array = np.asarray(bearings, dtype=float)
+    if bearing_array.ndim != 1 or not bearing_array.size or not np.isfinite(bearing_array).all():
+        raise ValueError("Bellhop3D ENV requires finite nonempty receiver bearings")
     out += f"{len(bearings)}\n"
     out += " ".join(map(str, bearings)) + " /\n"
-    run_option = run_type if str(run_type).startswith("'") else f"'{run_type}B   3'"
+    run_option_text = str(run_type).strip().strip("'\"")
+    if len(run_option_text) < 6:
+        run_option_text = f"{run_option_text}B   3"
+    run_option_chars = list(run_option_text.ljust(6))
+    if source_pattern is not None:
+        run_option_chars[2] = "*"
+    run_option = "'" + "".join(run_option_chars) + "'"
     out += f"{run_option}\n"
     num_elevation = config.solver.num_elevation_beams if config.solver.num_elevation_beams > 0 else 400
     num_azimuth = config.solver.num_azimuth_beams if config.solver.num_azimuth_beams > 0 else max(len(bearings), 1)
@@ -1134,24 +1474,66 @@ def generate_at_bellhop3d_env(config, env_file_path, run_type="C"):
     out += f"{num_azimuth}\n"
     out += f"{config.solver.azimuth_angles[0]} {config.solver.azimuth_angles[1]} /\n"
     step = config.solver.step_size if config.solver.step_size > 0 else 0.0
-    box_x = config.solver.box_x if config.solver.box_x is not None else (float(np.max(rr_vec)) * 1.1 if rr_vec.size else 1.0)
-    box_y = config.solver.box_y if config.solver.box_y is not None else box_x
+    box_x_m = config.solver.box_x if config.solver.box_x is not None else (float(np.max(rr_vec)) * 1100.0 if rr_vec.size else 1000.0)
+    box_y_m = config.solver.box_y if config.solver.box_y is not None else box_x_m
     box_z = config.solver.box_z if config.solver.box_z is not None else z_bottom * 1.2
-    out += f"{step} {box_x} {box_y} {box_z}\n"
+    out += f"{step} {box_x_m / 1000.0} {box_y_m / 1000.0} {box_z}\n"
     with open(env_file_path, 'w') as f:
         f.write(out)
 
-    if top_altimetry:
+    if top_altimetry_3d:
+        write_at_bathymetry_3d(env_file_path.with_suffix(".ati"), top_altimetry_3d, precision=sidecar_precision)
+    elif top_altimetry:
+        # Bellhop3D requires a 2D x/y top grid. Preserve legacy x-z profiles
+        # by extruding them through the computational y extent.
         ati_data = np.asarray(top_altimetry, dtype=np.float64)
-        interpolation = getattr(config.environment.surface, "altimetry_interpolation", None) or "L"
-        geoacoustics = getattr(config.environment.surface, "altimetry_geoacoustics", None)
-        geoacoustics_arr = None if geoacoustics is None else np.asarray(geoacoustics, dtype=np.float64)
-        write_at_boundary_profile(
-            env_file_path.with_suffix(".ati"),
-            ATBoundaryProfile(interpolation, ati_data[:, 0], ati_data[:, 1], geoacoustics_arr),
+        if ati_data.ndim != 2 or ati_data.shape[0] < 2 or ati_data.shape[1] != 2:
+            raise ValueError("Bellhop3D surface altimetry requires at least two (x, z) samples")
+        order = np.argsort(ati_data[:, 0])
+        y_extent = max(float(box_y_m), 1.0)
+        extruded = ATBathymetry3D(
+            interpolation="R",
+            x_m=ati_data[order, 0],
+            y_m=np.array([-y_extent, y_extent], dtype=np.float64),
+            z_m=np.tile(ati_data[order, 1], (2, 1)),
         )
+        write_at_bathymetry_3d(env_file_path.with_suffix(".ati"), extruded)
     if bottom_bathymetry_3d:
-        write_at_bathymetry_3d(env_file_path.with_suffix(".bty"), bottom_bathymetry_3d)
+        province_indices = getattr(bottom_bathymetry_3d, "province_indices", None)
+        province_properties = getattr(bottom_bathymetry_3d, "province_properties", None)
+        province_grain_sizes = getattr(bottom_bathymetry_3d, "province_grain_sizes", None)
+        if province_properties is not None and province_grain_sizes is not None:
+            raise ValueError("Bellhop3D province bathymetry cannot mix geoacoustic and grain-size properties")
+        if province_indices is not None or province_properties is not None or province_grain_sizes is not None:
+            if province_indices is None or (province_properties is None and province_grain_sizes is None):
+                raise ValueError("Bellhop3D province bathymetry requires indices and material properties")
+            if province_properties is not None:
+                if bottom.type != "acousto-elastic":
+                    raise ValueError("Bellhop3D geoacoustic provinces require an acousto-elastic bottom")
+                properties = np.asarray(province_properties, dtype=np.float64)
+                property_kind = "geoacoustic"
+            else:
+                if bottom.type != "grain-size":
+                    raise ValueError("Bellhop3D grain-size provinces require a grain-size bottom")
+                properties = np.asarray(province_grain_sizes, dtype=np.float64).reshape(-1, 1)
+                for grain in properties[:, 0]:
+                    grain_size_to_geoacoustic(grain)
+                property_kind = "grain_size"
+            write_at_bathymetry_3d_provinces(
+                env_file_path.with_suffix(".bty"),
+                ATBathymetry3DProvinces(
+                    interpolation=f"{getattr(bottom_bathymetry_3d, 'interpolation', 'R')}L",
+                    x_m=np.asarray(bottom_bathymetry_3d.x, dtype=np.float64),
+                    y_m=np.asarray(bottom_bathymetry_3d.y, dtype=np.float64),
+                    z_m=np.asarray(bottom_bathymetry_3d.z, dtype=np.float64),
+                    province_indices=np.asarray(province_indices, dtype=np.int64),
+                    province_properties=properties,
+                    province_property_kind=property_kind,
+                ),
+                precision=sidecar_precision,
+            )
+        else:
+            write_at_bathymetry_3d(env_file_path.with_suffix(".bty"), bottom_bathymetry_3d, precision=sidecar_precision)
     elif bottom_bathymetry:
         bty_data = np.asarray(bottom_bathymetry, dtype=np.float64)
         interpolation = getattr(config.environment.bottom, "bathymetry_interpolation", None) or "L"
@@ -1173,6 +1555,13 @@ def generate_at_bellhop3d_env(config, env_file_path, run_type="C"):
             env_file_path.with_suffix(".brc"),
             ATReflectionTable(table[:, 0], table[:, 1], table[:, 2]),
         )
+    if ssp_type == "hexahedral-3d":
+        ssp = config.environment.ssp
+        if ssp.x is None or ssp.y is None or ssp.z is None or ssp.c is None:
+            raise ValueError("Bellhop3D hexahedral-3d SSP requires x, y, z, and c grids")
+        write_at_ssp3d(env_file_path.with_suffix(".ssp"), ssp.x, ssp.y, ssp.z, ssp.c, precision=sidecar_precision)
+    if source_pattern is not None:
+        write_at_source_beam_pattern(env_file_path.with_suffix(".sbp"), source_pattern, precision=sidecar_precision)
 
 def read_at_shd_full(filename, *, frequency_hz=None, source_x_m=None, source_y_m=None):
     """Read an AT binary ``.shd`` file with source/bearing dimensions.
@@ -1496,6 +1885,15 @@ def read_at_ray_records(filename):
             break
         idx += 1
     idx += 1
+    if coordinate_system == "xyz":
+        source_counts = _at_numeric_values(lines[2])
+        if source_counts.size != 3 or ray_counts.size < 2:
+            raise ValueError("AT xyz rays require three source counts and two launch counts")
+        num_rays = int(np.prod(source_counts.astype(object))) * int(ray_counts[0]) * int(ray_counts[1])
+    elif coordinate_system == "rz":
+        source_counts = _at_numeric_values(lines[2])
+        if source_counts.size == 3 and ray_counts.size >= 2:
+            num_rays = int(np.prod(source_counts.astype(object))) * int(ray_counts[0]) * int(ray_counts[1])
     for _ in range(num_rays):
         if idx >= len(lines):
             break
@@ -1700,10 +2098,10 @@ def read_at_ssp2d(filename, *, range_unit="km"):
     return ATRangeDependentSSP(ranges_m=np.asarray(ranges, dtype=np.float64), c_matrix=c_matrix)
 
 def read_at_arr(filename):
-    """Read an AT ASCII .arr file into the postprocessing ArrivalData model."""
-    from pyacoustics.postprocessing.delay_and_sum import read_arrivals_ascii
+    """Read an AT ASCII or binary ``.arr`` file into ``ArrivalData``."""
+    from pyacoustics.postprocessing.delay_and_sum import read_arrivals
 
-    return read_arrivals_ascii(filename)
+    return read_arrivals(filename)
 
 def _env_int_at(lines, idx):
     if idx >= len(lines):
@@ -2240,9 +2638,16 @@ def read_at_source_beam_pattern(filename):
     return ATSourceBeamPattern(angles_deg=raw[:, 0], levels_db=raw[:, 1])
 
 
-def write_at_source_beam_pattern(filename, pattern):
+def _at_numeric_precision(precision):
+    if isinstance(precision, (bool, np.bool_)) or not isinstance(precision, (int, np.integer)) or precision not in (9, 17):
+        raise ValueError("AT sidecar precision must be 9 or 17 significant digits")
+    return int(precision)
+
+
+def write_at_source_beam_pattern(filename, pattern, *, precision=9):
     """Write an AT source beam pattern ``.sbp`` file."""
 
+    precision = _at_numeric_precision(precision)
     path = Path(filename)
     path.parent.mkdir(parents=True, exist_ok=True)
     angles = np.asarray(pattern.angles_deg, dtype=np.float64)
@@ -2254,7 +2659,7 @@ def write_at_source_beam_pattern(filename, pattern):
     with path.open("w") as handle:
         handle.write(f"{angles.size}\n")
         for angle, level in zip(angles, levels):
-            handle.write(f"{angle:.9g} {level:.9g}\n")
+            handle.write(f"{angle:.{precision}g} {level:.{precision}g}\n")
 
 
 def write_at_arr(filename, arrivals, **kwargs):
@@ -2826,9 +3231,40 @@ def write_at_ssp2d(filename, ranges_m, c_matrix):
             f.write(" ".join(f"{value:.9g}" for value in row) + " /\n")
 
 
-def write_at_bathymetry_3d(filename, bathymetry_3d, *, coordinate_unit="km"):
+def write_at_ssp3d(filename, x_m, y_m, z_m, c_grid, *, precision=9):
+    """Write a Bellhop3D ``H`` hexahedral SSP sidecar."""
+
+    precision = _at_numeric_precision(precision)
+    path = Path(filename)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    x = np.asarray(x_m, dtype=np.float64)
+    y = np.asarray(y_m, dtype=np.float64)
+    z = np.asarray(z_m, dtype=np.float64)
+    speeds = np.asarray(c_grid, dtype=np.float64)
+    if x.ndim != 1 or y.ndim != 1 or z.ndim != 1 or min(x.size, y.size, z.size) < 2:
+        raise ValueError("Bellhop3D hexahedral-3d SSP requires 1D x, y, and z grids with at least two points")
+    if speeds.shape != (x.size, y.size, z.size):
+        raise ValueError("Bellhop3D hexahedral-3d c grid must have shape (len(x), len(y), len(z))")
+    if not np.isfinite(speeds).all():
+        raise ValueError("Bellhop3D hexahedral-3d c grid must contain only finite values")
+
+    with path.open("w") as f:
+        f.write(f"{x.size}\n")
+        f.write(" ".join(f"{value:.{precision}g}" for value in x / 1000.0) + " /\n")
+        f.write(f"{y.size}\n")
+        f.write(" ".join(f"{value:.{precision}g}" for value in y / 1000.0) + " /\n")
+        f.write(f"{z.size}\n")
+        f.write(" ".join(f"{value:.{precision}g}" for value in z) + " /\n")
+        for iz in range(z.size):
+            for iy in range(y.size):
+                f.write(" ".join(f"{value:.{precision}g}" for value in speeds[:, iy, iz]) + " /\n")
+
+
+def write_at_bathymetry_3d(filename, bathymetry_3d, *, coordinate_unit="km", precision=9):
     """Write an AT Bellhop3D gridded bathymetry ``.bty`` file."""
 
+    precision = _at_numeric_precision(precision)
     path = Path(filename)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -2855,11 +3291,11 @@ def write_at_bathymetry_3d(filename, bathymetry_3d, *, coordinate_unit="km"):
     with path.open("w") as f:
         f.write(f"'{interpolation}'\n")
         f.write(f"{x.size}\n")
-        f.write(" ".join(f"{value:.9g}" for value in x_out) + " /\n")
+        f.write(" ".join(f"{value:.{precision}g}" for value in x_out) + " /\n")
         f.write(f"{y.size}\n")
-        f.write(" ".join(f"{value:.9g}" for value in y_out) + " /\n")
+        f.write(" ".join(f"{value:.{precision}g}" for value in y_out) + " /\n")
         for row in z:
-            f.write(" ".join(f"{value:.9g}" for value in row) + "\n")
+            f.write(" ".join(f"{value:.{precision}g}" for value in row) + "\n")
 
 
 def read_at_bathymetry_3d(filename, *, coordinate_unit="km"):
@@ -3020,16 +3456,17 @@ def read_at_bathymetry_3d_provinces(filename, *, coordinate_unit="km"):
     )
 
 
-def write_at_bathymetry_3d_provinces(filename, bathymetry_3d, *, coordinate_unit="km"):
+def write_at_bathymetry_3d_provinces(filename, bathymetry_3d, *, coordinate_unit="km", precision=9):
     """Write Bellhop3D long-format province/material ``.bty`` data."""
 
+    precision = _at_numeric_precision(precision)
     path = Path(filename)
     path.parent.mkdir(parents=True, exist_ok=True)
     x = np.asarray(bathymetry_3d.x_m, dtype=np.float64)
     y = np.asarray(bathymetry_3d.y_m, dtype=np.float64)
     z = np.asarray(bathymetry_3d.z_m, dtype=np.float64)
-    province_indices = np.asarray(bathymetry_3d.province_indices, dtype=np.int64)
-    province_properties = np.asarray(bathymetry_3d.province_properties, dtype=np.float64)
+    province_indices = np.asarray(bathymetry_3d.province_indices)
+    province_properties = np.asarray(bathymetry_3d.province_properties, dtype=object)
     if x.ndim != 1 or y.ndim != 1 or x.size < 2 or y.size < 2:
         raise ValueError("Bellhop3D province bathymetry requires at least two x and y coordinates")
     if z.shape != (y.size, x.size):
@@ -3040,6 +3477,20 @@ def write_at_bathymetry_3d_provinces(filename, bathymetry_3d, *, coordinate_unit
         raise ValueError("Bellhop3D province properties must be a non-empty 2D array")
     if np.any(province_indices < 1) or np.any(province_indices > province_properties.shape[0]):
         raise ValueError("Bellhop3D province indices must refer to defined province properties")
+    from types import SimpleNamespace
+    from .bellhop3d.material import province_materials
+    kind = bathymetry_3d.province_property_kind
+    if kind not in {"geoacoustic", "grain_size"}:
+        raise ValueError("Unknown province material family")
+    if kind == "grain_size" and province_properties.shape[1] != 1:
+        raise ValueError("Grain-size province rows require one phi value")
+    checked = province_materials(SimpleNamespace(z=z,
+        province_indices=bathymetry_3d.province_indices,
+        province_properties=province_properties if kind == "geoacoustic" else None,
+        province_grain_sizes=province_properties[:, 0] if kind == "grain_size" else None),
+        "acousto-elastic" if kind == "geoacoustic" else "grain-size", physical=False)
+    province_indices = checked["indices"]
+    province_properties = checked["geoacoustics"] if kind == "geoacoustic" else checked["grain_sizes"][:, None]
     if coordinate_unit == "km":
         x_out = x / 1000.0
         y_out = y / 1000.0
@@ -3057,16 +3508,16 @@ def write_at_bathymetry_3d_provinces(filename, bathymetry_3d, *, coordinate_unit
     with path.open("w") as f:
         f.write(f"'{interpolation}' \n")
         f.write(f"{x.size}\n")
-        f.write(" ".join(f"{value:.9g}" for value in x_out) + "\n")
+        f.write(" ".join(f"{value:.{precision}g}" for value in x_out) + "\n")
         f.write(f"{y.size}\n")
-        f.write(" ".join(f"{value:.9g}" for value in y_out) + "\n")
+        f.write(" ".join(f"{value:.{precision}g}" for value in y_out) + "\n")
         for row in z:
-            f.write(" ".join(f"{value:.9g}" for value in row) + "\n")
+            f.write(" ".join(f"{value:.{precision}g}" for value in row) + "\n")
         for row in province_indices:
             f.write(" ".join(str(int(value)) for value in row) + "\n")
         f.write(f"{province_properties.shape[0]}\n")
         for row in province_properties:
-            f.write(" ".join(f"{value:.9g}" for value in row) + "\n")
+            f.write(" ".join(f"{value:.{precision}g}" for value in row) + "\n")
 
 
 def read_at_ati(filename):
@@ -3161,40 +3612,106 @@ def _unpack_at_mod_complex64(payload):
     return complex(real, imag)
 
 
-def write_at_mod(filename, modes, z_bins, title="PyAcoustics native Kraken", wavenumbers=None, metadata=None):
-    """Write a minimal AT-compatible binary Kraken ``.mod`` file."""
-    import struct
-    import numpy as np
-    from pathlib import Path
+def _at_mod_halfspace_record(top, bottom, z_bins):
+    payload = b""
+    for boundary, default_bc, default_depth in [(top, "V", z_bins[0]), (bottom, "A", z_bins[-1])]:
+        payload += (str(boundary.get("bc", default_bc))[:1].encode("ascii", errors="ignore").ljust(1, b" ")
+                    + _pack_at_mod_complex64(boundary.get("c_p", 0.0))
+                    + _pack_at_mod_complex64(boundary.get("c_s", 0.0))
+                    + struct.pack("<2f", float(boundary.get("rho", 0.0)), float(boundary.get("depth", default_depth))))
+    return payload
+
+
+def _read_at_mod_halfspaces(payload):
+    if len(payload) < 50:
+        raise ValueError("Truncated MOD halfspace record")
+    result = []
+    for offset in (0, 25):
+        result.append({"bc": payload[offset:offset+1].decode("ascii", errors="ignore").strip(),
+                       "c_p": _unpack_at_mod_complex64(payload[offset+1:offset+9]),
+                       "c_s": _unpack_at_mod_complex64(payload[offset+9:offset+17]),
+                       "rho": struct.unpack("<f", payload[offset+17:offset+21])[0],
+                       "depth": struct.unpack("<f", payload[offset+21:offset+25])[0]})
+    return tuple(result)
+
+
+def _at_mod_mode_set_arrays(modes, wavenumbers, frequency_count):
+    """Normalize single and broadband mode-set inputs for ``write_at_mod``."""
+
+    if isinstance(modes, np.ndarray) and modes.ndim == 2:
+        mode_sets = (np.asarray(modes, dtype=np.complex64),)
+    elif isinstance(modes, np.ndarray) and modes.ndim == 3:
+        mode_sets = tuple(np.asarray(item, dtype=np.complex64) for item in modes)
+    else:
+        mode_sets = tuple(np.asarray(item, dtype=np.complex64) for item in modes)
+    if not mode_sets or any(item.ndim != 2 for item in mode_sets):
+        raise ValueError("modes must be a 2D array or a non-empty sequence of 2D mode sets")
+    if len(mode_sets) != frequency_count:
+        raise ValueError("the number of mode sets must match metadata freq_vec")
+
+    if wavenumbers is None:
+        wavenumber_sets = (None,) * len(mode_sets)
+    else:
+        if isinstance(wavenumbers, np.ndarray) and wavenumbers.ndim == 1 and len(mode_sets) == 1:
+            wavenumber_sets = (np.asarray(wavenumbers, dtype=np.complex64),)
+        elif isinstance(wavenumbers, np.ndarray) and wavenumbers.ndim == 2:
+            wavenumber_sets = tuple(np.asarray(item, dtype=np.complex64) for item in wavenumbers)
+        else:
+            wavenumber_sets = tuple(np.asarray(item, dtype=np.complex64) for item in wavenumbers)
+    if len(wavenumber_sets) != len(mode_sets):
+        raise ValueError("the number of wavenumber sets must match the number of mode sets")
+    for mode_set, wavenumber_set in zip(mode_sets, wavenumber_sets):
+        if wavenumber_set is not None and wavenumber_set.shape != (mode_set.shape[0],):
+            raise ValueError("each wavenumber set must have one value per mode")
+    if len(mode_sets) > 1 and any(item is None for item in wavenumber_sets):
+        raise ValueError("broadband .mod output requires wavenumbers for every mode set")
+    return mode_sets, wavenumber_sets
+
+
+def write_at_mod(filename, modes, z_bins, title="PyAcoustics native Kraken", wavenumbers=None, metadata=None,
+                 *, halfspaces_by_frequency=None, record_words=None):
+    """Write a single- or multi-frequency AT-compatible Kraken ``.mod`` file.
+
+    Broadband files contain one mode count, halfspace record, modal table and
+    wavenumber table for every header frequency, matching AT ``ReadModes``.
+    """
 
     filename = Path(filename)
     filename.parent.mkdir(parents=True, exist_ok=True)
-
-    modes = np.asarray(modes, dtype=np.complex64)
     z_bins = np.asarray(z_bins, dtype=np.float32)
-    if modes.ndim != 2:
-        raise ValueError("modes must be a 2D array")
-    if modes.shape[1] != z_bins.size:
-        raise ValueError("modes depth dimension must match z_bins")
-    if wavenumbers is not None:
-        wavenumbers = np.asarray(wavenumbers, dtype=np.complex64)
-        if wavenumbers.shape != (modes.shape[0],):
-            raise ValueError("wavenumbers must have one value per mode")
+    if z_bins.ndim != 1 or z_bins.size == 0:
+        raise ValueError("z_bins must be a non-empty one-dimensional array")
     metadata = metadata or {}
-    n_modes, n_z = modes.shape
+    freq_vec = np.asarray(metadata.get("freq_vec", [metadata.get("frequency", 0.0)]), dtype=np.float64)
+    if freq_vec.ndim != 1 or freq_vec.size == 0:
+        raise ValueError("metadata freq_vec must be a non-empty one-dimensional sequence")
+    if freq_vec.size > 1000:
+        raise ValueError("AT MOD supports at most 1000 frequencies")
+    if not np.isfinite(freq_vec).all():
+        raise ValueError("metadata freq_vec must contain only finite frequencies")
+    mode_sets, wavenumber_sets = _at_mod_mode_set_arrays(modes, wavenumbers, freq_vec.size)
+    if any(mode_set.shape[1] != z_bins.size for mode_set in mode_sets):
+        raise ValueError("each mode set depth dimension must match z_bins")
 
+    n_z = z_bins.size
     media = metadata.get("media")
     if media is None:
-        media = [{"n": max(n_z - 1, 0), "material": "ACOUSTIC", "depth": float(z_bins[0]) if n_z else 0.0, "rho": 1.0}]
+        media = [{"n": max(n_z - 1, 0), "material": "ACOUSTIC", "depth": float(z_bins[0]), "rho": 1.0}]
     nmedia = len(media)
-    freq_vec = np.asarray(metadata.get("freq_vec", [metadata.get("frequency", 0.0)]), dtype=np.float32)
-    if freq_vec.size == 0:
-        freq_vec = np.array([0.0], dtype=np.float32)
-    top = metadata.get("top", {})
-    bottom = metadata.get("bottom", {})
-
-    lrecl = max(32, 2 * n_z, 2 * n_modes, 3 * nmedia, 2 * freq_vec.size)
+    max_modes = max(mode_set.shape[0] for mode_set in mode_sets)
+    lrecl = max(32, 2 * n_z, 2 * max_modes, 3 * nmedia, 2 * freq_vec.size)
+    if record_words is not None:
+        if (not isinstance(record_words, (int, np.integer)) or isinstance(record_words, (bool, np.bool_))
+                or record_words < lrecl):
+            raise ValueError("MOD record_words must be an integer large enough for every profile payload")
+        lrecl = int(record_words)
     rec_size = lrecl * 4
+    if halfspaces_by_frequency is None:
+        halfspaces_by_frequency = [metadata] * freq_vec.size
+    if len(halfspaces_by_frequency) != freq_vec.size:
+        raise ValueError("MOD halfspaces_by_frequency must match the frequency count")
+    halfspace_records = [_at_mod_halfspace_record(item.get("top", {}), item.get("bottom", {}), z_bins)
+                         for item in halfspaces_by_frequency]
 
     def pack_record(payload):
         if len(payload) > rec_size:
@@ -3203,7 +3720,6 @@ def write_at_mod(filename, modes, z_bins, title="PyAcoustics native Kraken", wav
 
     title_bytes = title.encode("ascii", errors="ignore")[:80].ljust(80, b" ")
     header = struct.pack("<i", lrecl) + title_bytes + struct.pack("<4i", freq_vec.size, nmedia, n_z, n_z)
-
     media_counts = b"".join(
         struct.pack("<i", int(medium.get("n", max(n_z - 1, 0)))) + _pack_at_mod_char8(medium.get("material", "ACOUSTIC"))
         for medium in media
@@ -3212,80 +3728,192 @@ def write_at_mod(filename, modes, z_bins, title="PyAcoustics native Kraken", wav
         struct.pack("<2f", float(medium.get("depth", 0.0)), float(medium.get("rho", 1.0)))
         for medium in media
     )
-    top_bc = str(top.get("bc", "V"))[:1].encode("ascii", errors="ignore").ljust(1, b" ")
-    bot_bc = str(bottom.get("bc", "A"))[:1].encode("ascii", errors="ignore").ljust(1, b" ")
-    halfspace = (
-        top_bc
-        + _pack_at_mod_complex64(top.get("c_p", 0.0))
-        + _pack_at_mod_complex64(top.get("c_s", 0.0))
-        + struct.pack("<2f", float(top.get("rho", 0.0)), float(top.get("depth", float(z_bins[0]) if n_z else 0.0)))
-        + bot_bc
-        + _pack_at_mod_complex64(bottom.get("c_p", 0.0))
-        + _pack_at_mod_complex64(bottom.get("c_s", 0.0))
-        + struct.pack("<2f", float(bottom.get("rho", 0.0)), float(bottom.get("depth", float(z_bins[-1]) if n_z else 0.0)))
-    )
-
-    with filename.open("wb") as f:
-        f.write(pack_record(header))
-        f.write(pack_record(media_counts))
-        f.write(pack_record(media_depths))
-        f.write(pack_record(freq_vec.astype("<f4").tobytes()))
-        f.write(pack_record(z_bins.astype("<f4").tobytes()))
-        f.write(pack_record(struct.pack("<i", n_modes)))
-        f.write(pack_record(halfspace))
-        for mode in modes:
-            f.write(pack_record(mode.astype("<c8").tobytes()))
-        if wavenumbers is not None:
-            first = 0
-            values_per_record = lrecl // 2
-            while first < n_modes:
-                last = min(n_modes, first + values_per_record)
-                f.write(pack_record(wavenumbers[first:last].astype("<c8").tobytes()))
-                first = last
+    with filename.open("wb") as stream:
+        stream.write(pack_record(header))
+        stream.write(pack_record(media_counts))
+        stream.write(pack_record(media_depths))
+        stream.write(pack_record(freq_vec.astype("<f8").tobytes()))
+        stream.write(pack_record(z_bins.astype("<f4").tobytes()))
+        for mode_set, wavenumber_set, halfspace in zip(mode_sets, wavenumber_sets, halfspace_records):
+            stream.write(pack_record(struct.pack("<i", mode_set.shape[0])))
+            stream.write(pack_record(halfspace))
+            for mode in mode_set:
+                stream.write(pack_record(mode.astype("<c8").tobytes()))
+            if wavenumber_set is not None:
+                if mode_set.shape[0] == 0:
+                    stream.write(pack_record(b""))
+                values_per_record = lrecl // 2
+                for first in range(0, mode_set.shape[0], values_per_record):
+                    stream.write(pack_record(wavenumber_set[first:first + values_per_record].astype("<c8").tobytes()))
 
 
-def read_at_mod_wavenumbers(filename):
-    """Read the optional modal wavenumber record from a Kraken ``.mod`` file."""
-    import os
-    import struct
-    import numpy as np
+def _decode_at_mod_frequencies(payload, count, frequency_precision="auto"):
+    """Decode AT doubles or the old native zero-padded float32 record."""
+    if frequency_precision not in {"auto", "float64", "legacy-float32"}:
+        raise ValueError("MOD frequency_precision must be auto, float64 or legacy-float32")
+    if count < 1 or count > 1000:
+        raise ValueError("MOD frequency count must be between 1 and 1000")
+    encoding = "float64" if frequency_precision == "auto" else frequency_precision
+    if frequency_precision == "auto" and len(payload) >= count * 8:
+        legacy = np.frombuffer(payload[:count * 4], dtype="<f4")
+        # Old native files filled the unused frequency payload with zeros.
+        # Real positive AT doubles occupy both words; explicit selection
+        # remains available for unusual or ambiguous legacy records.
+        if (not any(payload[count * 4:count * 8])
+                and np.isfinite(legacy).all() and np.all(legacy >= np.finfo(np.float32).tiny)):
+            encoding = "legacy-float32"
+    size = count * (8 if encoding == "float64" else 4)
+    if len(payload) < size:
+        raise ValueError("Truncated MOD frequency record")
+    values = np.frombuffer(payload[:size], dtype="<f8" if encoding == "float64" else "<f4").astype(np.float64)
+    if not np.isfinite(values).all():
+        raise ValueError("MOD frequency record contains non-finite values")
+    return values, encoding
 
-    if not os.path.exists(filename) or os.path.getsize(filename) < 100:
-        return np.array([])
 
-    with open(filename, "rb") as f:
-        lrecl_raw = f.read(4)
+def read_at_mod_profiles(filename, *, frequency_precision="auto"):
+    """Read every adiabatic profile and frequency set from an AT ``.mod`` file.
+
+    AT Kraken writes a five-record header before every range-dependent
+    profile.  A conventional range-independent file has one profile, while
+    a broadband profile contains one modal set per header frequency.  The
+    nested return layout is ``(profile, frequency_set)``.
+    ``float64`` selects standard AT frequencies; ``legacy-float32`` selects
+    old native files. ``auto`` recognizes their positive zero-padded records.
+    """
+
+    path = Path(filename)
+    if not path.exists() or path.stat().st_size < 100:
+        return ()
+    with path.open("rb") as stream:
+        lrecl_raw = stream.read(4)
         if len(lrecl_raw) < 4:
-            return np.array([])
+            return ()
         lrecl = struct.unpack("<i", lrecl_raw)[0]
+        if lrecl <= 0:
+            return ()
         rec_size = lrecl * 4
+        record_count = path.stat().st_size // rec_size
+        if record_count < 6:
+            return ()
 
-        f.seek(5 * rec_size)
-        m_raw = f.read(4)
-        if len(m_raw) < 4:
-            return np.array([])
-        n_modes = struct.unpack("<i", m_raw)[0]
-        if n_modes <= 0 or n_modes > 100000:
-            return np.array([])
-
+        profiles = []
+        profile_record = 0
         values_per_record = max(lrecl // 2, 1)
-        chunks = []
-        first = 0
-        record = 7 + n_modes
-        while first < n_modes:
-            count = min(n_modes - first, values_per_record)
-            f.seek(record * rec_size)
-            raw = f.read(count * 8)
-            if len(raw) < count * 8:
-                return np.array([])
-            floats = np.frombuffer(raw, dtype="<f4")
-            chunks.append(floats[0::2] + 1j * floats[1::2])
-            first += count
-            record += 1
-        return np.concatenate(chunks) if chunks else np.array([])
+        while profile_record + 5 < record_count:
+            stream.seek(profile_record * rec_size)
+            header = stream.read(100)
+            if len(header) < 100:
+                break
+            header_lrecl = struct.unpack("<i", header[:4])[0]
+            nfreq, _, ntot, nmat = struct.unpack("<4i", header[84:100])
+            if (
+                header_lrecl != lrecl
+                or not (0 < nfreq <= 1000 and 0 < ntot <= 100000 and 0 < nmat <= 100000)
+            ):
+                break
+
+            stream.seek((profile_record + 3) * rec_size)
+            freq_vec, _ = _decode_at_mod_frequencies(stream.read(rec_size), nfreq, frequency_precision)
+            stream.seek((profile_record + 4) * rec_size)
+            z_bins = np.frombuffer(stream.read(ntot * 4), dtype="<f4").astype(np.float64)
+            if freq_vec.size != nfreq or z_bins.size != ntot:
+                break
+
+            mode_sets = []
+            record = profile_record + 5
+            complete_profile = True
+            for frequency in freq_vec:
+                if record >= record_count:
+                    complete_profile = False
+                    break
+                stream.seek(record * rec_size)
+                mode_count_raw = stream.read(4)
+                if len(mode_count_raw) < 4:
+                    complete_profile = False
+                    break
+                mode_count = struct.unpack("<i", mode_count_raw)[0]
+                if mode_count < 0 or mode_count > 100000:
+                    complete_profile = False
+                    break
+                stream.seek((record + 1) * rec_size)
+                top_halfspace, bottom_halfspace = _read_at_mod_halfspaces(stream.read(50))
+                modes = []
+                for mode_index in range(mode_count):
+                    stream.seek((record + 2 + mode_index) * rec_size)
+                    raw = stream.read(nmat * 8)
+                    if len(raw) < nmat * 8:
+                        complete_profile = False
+                        break
+                    values = np.frombuffer(raw, dtype="<f4")
+                    modes.append(values[0::2] + 1j * values[1::2])
+                if not complete_profile:
+                    break
+                wavenumber_record = record + 2 + mode_count
+                chunks = []
+                wavenumbers_present = True
+                if mode_count == 0:
+                    stream.seek((record + 2) * rec_size)
+                    empty_table = stream.read(rec_size)
+                    wavenumbers_present = len(empty_table) == rec_size and not any(empty_table)
+                for first in range(0, mode_count, values_per_record):
+                    count = min(mode_count - first, values_per_record)
+                    if wavenumber_record >= record_count:
+                        # ``write_at_mod`` permits a lightweight single-profile
+                        # file without modal wavenumbers for I/O round trips.
+                        # AT-generated files include the table, but preserve the
+                        # established reader behavior for that native variant.
+                        wavenumbers_present = False
+                        break
+                    stream.seek(wavenumber_record * rec_size)
+                    raw = stream.read(count * 8)
+                    if len(raw) < count * 8:
+                        complete_profile = False
+                        break
+                    values = np.frombuffer(raw, dtype="<f4")
+                    chunks.append(values[0::2] + 1j * values[1::2])
+                    wavenumber_record += 1
+                if not complete_profile:
+                    break
+                mode_sets.append(
+                    ATKrakenModeSet(
+                        frequency_hz=float(frequency),
+                        modes=np.asarray(modes, dtype=np.complex64).reshape(mode_count, nmat),
+                        z_bins_m=z_bins.copy(),
+                        wavenumbers_1pm=np.concatenate(chunks).astype(np.complex64)
+                        if wavenumbers_present and chunks
+                        else np.array([], dtype=np.complex64),
+                        top_halfspace=top_halfspace,
+                        bottom_halfspace=bottom_halfspace,
+                        model_family="KRAKENC" if header[4:11] == b"KRAKENC" else "KRAKEN",
+                    )
+                )
+                if wavenumbers_present:
+                    record += 3 + mode_count + (2 * mode_count - 1) // lrecl if mode_count else 3
+                else:
+                    record += 2 + mode_count
+            if not complete_profile:
+                break
+            profiles.append(tuple(mode_sets))
+            profile_record = record
+        return tuple(profiles)
 
 
-def read_at_mod_metadata(filename):
+def read_at_mod_frequency_sets(filename, *, frequency_precision="auto"):
+    """Read every frequency-specific mode set in the first AT ``.mod`` profile."""
+
+    profiles = read_at_mod_profiles(filename, frequency_precision=frequency_precision)
+    return profiles[0] if profiles else ()
+
+
+def read_at_mod_wavenumbers(filename, *, frequency_precision="auto"):
+    """Read wavenumbers from the first AT Kraken ``.mod`` frequency set."""
+
+    mode_sets = read_at_mod_frequency_sets(filename, frequency_precision=frequency_precision)
+    return mode_sets[0].wavenumbers_1pm if mode_sets else np.array([])
+
+
+def read_at_mod_metadata(filename, *, frequency_precision="auto"):
     """Read native/AT-style Kraken ``.mod`` header metadata."""
     import os
     import struct
@@ -3330,7 +3958,7 @@ def read_at_mod_metadata(filename):
             medium["rho"] = rho
 
         f.seek(3 * rec_size)
-        freq_vec = np.frombuffer(f.read(nfreq * 4), dtype="<f4").astype(np.float64)
+        freq_vec, frequency_encoding = _decode_at_mod_frequencies(f.read(rec_size), nfreq, frequency_precision)
 
         f.seek(4 * rec_size)
         z_bins = np.frombuffer(f.read(ntot * 4), dtype="<f4").astype(np.float64)
@@ -3372,58 +4000,18 @@ def read_at_mod_metadata(filename):
             "mode_count": mode_count,
             "media": media,
             "freq_vec": freq_vec,
+            "frequency_encoding": frequency_encoding,
             "z_bins": z_bins,
             "top": top,
             "bottom": bottom,
         }
 
-def read_at_mod(filename):
+def read_at_mod(filename, *, frequency_precision="auto"):
     """
     Reads a binary .mod file produced by Kraken.
     Follows the exact logic of Acoustics Toolbox read_modes_bin.m
     """
-    import os
-    import struct
-    import numpy as np
-
-    if not os.path.exists(filename) or os.path.getsize(filename) < 100:
+    mode_sets = read_at_mod_frequency_sets(filename, frequency_precision=frequency_precision)
+    if not mode_sets:
         return np.array([]), np.array([])
-        
-    with open(filename, 'rb') as f:
-        # First 4 bytes is LRecl in WORDS
-        lrecl_raw = f.read(4)
-        if len(lrecl_raw) < 4: return np.array([]), np.array([])
-        LRecl = struct.unpack('<i', lrecl_raw)[0]
-        rec_size = LRecl * 4
-        
-        # Record 0 (Header)
-        f.seek(4) # Skip the 4-byte LRecl
-        title = f.read(80).decode('ascii', errors='ignore').strip()
-        nfreq, nmedia, ntot, nmat = struct.unpack('<4i', f.read(16))
-        
-        if ntot <= 0 or ntot > 100000 or nmat <= 0:
-            return np.array([]), np.array([])
-            
-        # Record 4 (0-based 4, which is the 5th record) is z
-        f.seek(4 * rec_size)
-        z_bins = np.frombuffer(f.read(ntot * 4), dtype='<f4')
-        
-        # Record 5 is M (number of modes)
-        f.seek(5 * rec_size)
-        M = struct.unpack('<i', f.read(4))[0]
-        
-        if M <= 0 or M > 100000:
-            return np.array([]), z_bins
-            
-        # Modes start at Record 7
-        modes = []
-        for i in range(1, M + 1):
-            f.seek((6 + i) * rec_size)
-            phi_raw = f.read(nmat * 8)
-            if len(phi_raw) < nmat * 8:
-                break
-            phi_floats = np.frombuffer(phi_raw, dtype='<f4')
-            phi_complex = phi_floats[0::2] + 1j * phi_floats[1::2]
-            modes.append(phi_complex)
-            
-        return np.array(modes), z_bins
+    return mode_sets[0].modes, mode_sets[0].z_bins_m

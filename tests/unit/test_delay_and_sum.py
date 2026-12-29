@@ -1,4 +1,5 @@
 import importlib
+import struct
 
 import numpy as np
 import pytest
@@ -11,7 +12,9 @@ from pyacoustics.postprocessing.delay_and_sum import (
     DelayAndSumResult,
     delay_and_sum,
     matched_filter_timeseries,
+    read_arrivals,
     read_arrivals_ascii,
+    read_arrivals_binary,
     save_matlab_timeseries,
     save_matched_filter_matlab,
 )
@@ -27,6 +30,16 @@ from pyacoustics.schema import (
     SSPModel,
 )
 from pyacoustics.simulation import Simulation
+
+
+def _fortran_record(payload: bytes, marker_bytes: int = 4) -> bytes:
+    marker = struct.pack("<i" if marker_bytes == 4 else "<q", len(payload))
+    return marker + payload + marker
+
+
+def _counted_binary_record(values, dtype: str) -> bytes:
+    array = np.asarray(values, dtype=dtype)
+    return _fortran_record(struct.pack("<i", array.size) + array.tobytes())
 
 
 def test_read_arrivals_ascii_2d(tmp_path):
@@ -54,6 +67,77 @@ def test_read_arrivals_ascii_2d(tmp_path):
     assert np.isclose(record.amplitudes[0], 2.0j)
     assert np.isclose(record.delays[0], 0.003 + 0.0j)
     assert np.isclose(record.rcvr_decl_angles[0], 1.0)
+
+
+def test_read_arrivals_binary_2d_and_auto_detection(tmp_path):
+    arr_file = tmp_path / "binary-2d.arr"
+    payload = b"".join(
+        [
+            _fortran_record(b"'2D'"),
+            _fortran_record(np.asarray([100.0], dtype="<f4").tobytes()),
+            _counted_binary_record([50.0], "<f4"),
+            _counted_binary_record([100.0], "<f4"),
+            _counted_binary_record([1000.0], "<f8"),
+            _fortran_record(struct.pack("<i", 1)),
+            _fortran_record(struct.pack("<i", 1)),
+            _fortran_record(np.asarray([2.0, 90.0, 0.003, 0.0, -1.0, 1.0, 2.0, 3.0], dtype="<f4").tobytes()),
+        ]
+    )
+    arr_file.write_bytes(payload)
+
+    binary_data = read_arrivals_binary(arr_file)
+    auto_data = read_arrivals(arr_file)
+
+    assert not binary_data.is_3d
+    assert binary_data.frequency == pytest.approx(100.0)
+    record = binary_data.arrivals[0, 0, 0]
+    assert record.count == 1
+    assert record.amplitudes[0] == pytest.approx(2.0j)
+    assert record.delays[0] == pytest.approx(0.003 + 0.0j)
+    assert record.num_top_bounces[0] == 2
+    assert record.num_bottom_bounces[0] == 3
+    assert auto_data.arrivals[0, 0, 0].amplitudes[0] == pytest.approx(record.amplitudes[0])
+
+
+def test_read_arrivals_binary_3d_with_eight_byte_record_markers(tmp_path):
+    arr_file = tmp_path / "binary-3d.arr"
+    marker_bytes = 8
+
+    def record(payload: bytes) -> bytes:
+        marker = struct.pack("<q", len(payload))
+        return marker + payload + marker
+
+    def counted(values, dtype: str) -> bytes:
+        array = np.asarray(values, dtype=dtype)
+        return record(struct.pack("<i", array.size) + array.tobytes())
+
+    payload = b"".join(
+        [
+            record(b"'3D'"),
+            record(np.asarray([150.0], dtype="<f4").tobytes()),
+            counted([0.0], "<f8"),
+            counted([0.0], "<f8"),
+            counted([60.0], "<f4"),
+            counted([80.0], "<f4"),
+            counted([2000.0], "<f8"),
+            counted([15.0], "<f8"),
+            record(struct.pack("<i", 1)),
+            record(struct.pack("<i", 1)),
+            record(np.asarray([1.5, 180.0, 1.2, 0.01, -5.0, 10.0, 4.0, 12.0, 1.0, 2.0], dtype="<f4").tobytes()),
+        ]
+    )
+    arr_file.write_bytes(payload)
+
+    data = read_arrivals_binary(arr_file)
+
+    assert data.is_3d
+    assert data.arrivals.shape == (1, 1, 1, 1)
+    np.testing.assert_allclose(data.source_x, [0.0])
+    np.testing.assert_allclose(data.receiver_bearings, [15.0])
+    arrival = data.arrivals[0, 0, 0, 0]
+    assert arrival.amplitudes[0] == pytest.approx(-1.5 + 0.0j)
+    assert arrival.src_azim_angles[0] == pytest.approx(10.0)
+    assert arrival.num_bottom_bounces[0] == 2
 
 
 def test_read_arrivals_ascii_2d_irregular_receiver_grid(tmp_path):

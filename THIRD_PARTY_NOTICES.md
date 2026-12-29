@@ -1,16 +1,15 @@
 # Third-Party Notices
 
-## Acoustics Toolbox
+## Acoustics Toolbox (AT)
 
-Acoustics Toolbox (AT) is a separate project distributed under the GNU General Public License version 3. It is not a runtime dependency of the native Python solvers and its binaries or implementation source are not bundled in this repository.
+Acoustics Toolbox (AT) is distributed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`). AT binaries are not bundled in this repository and are only required for optional external parity runs (`AT_BIN_PATH`).
 
-This repository contains a limited number of AT-compatible numerical fixtures under:
+Selected AT-compatible numerical fixtures under `tests/` remain covered by `GPL-3.0-or-later` and are retained strictly for compatibility and regression validation.
 
-- `tests/3DAtlantic/`
-- `tests/Bellhop3DTests/KoreanSeas/`
-- `tests/Bellhop3DTests/Taiwan/`
-- selected reference files under `tests/Munk/`
+## SAGA
 
-Files copied unchanged from the AT sample corpus remain covered by GPL-3.0 and are used only for compatibility and regression validation. The applicable license text is stored at `tests/third_party/acoustics-toolbox/LICENSE`.
+SAGA (Seismo-Acoustic Inversion using Genetic Algorithms) is distributed under `GPL-3.0-or-later`. Native Python forward-model ports under `pyacoustics/solvers/` (`oases`, `orca`, `gama`, `snap`, `snaprd`, `prosim`, `popp`, `ramgeo`, `tpem`) follow SAGA physical formulations and file formats.
 
-Project code under `pyacoustics/` is independently implemented and covered by the repository's MIT License unless a file states otherwise.
+## Repository License
+
+Starting with `v2.0.0` (following `1.2.x` SAGA consolidation), this repository is distributed under `GPL-3.0-or-later` (see [LICENSE](LICENSE)). Earlier `v1.1.0` snapshots were released under MIT prior to SAGA solver consolidation.

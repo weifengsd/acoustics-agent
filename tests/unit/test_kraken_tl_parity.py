@@ -1,8 +1,11 @@
+import os
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from pyacoustics.benchmarks.at_presets import canonical_kraken_benchmark_cases
 from pyacoustics.schema import (
     BellhopConfig,
     BoundaryCondition,
@@ -16,19 +19,22 @@ from pyacoustics.schema import (
     SSPModel,
 )
 from pyacoustics.simulation import Simulation
-from pyacoustics.solvers.external_io import read_at_prt
+from pyacoustics.solvers.external_io import ATPRTLog, read_at_prt
 from pyacoustics.solvers.kraken.tl_parity import (
     BenchmarkThresholds,
+    KrakenATModeData,
     KrakenATTLResult,
     KrakenBenchmarkCase,
     KrakenTLParityMetrics,
     KrakenTLParityReport,
     compare_mode_summaries,
+    compare_native_modes_to_at_mod,
     compare_native_modes_to_prt,
     compare_tl_grids,
     compute_native_tl_grid,
     kraken_benchmark_row,
     run_at_tl_grid,
+    run_kraken_broadband_tl_parity,
     run_kraken_benchmark_matrix,
     run_kraken_tl_parity,
     summarize_native_modes,
@@ -200,8 +206,10 @@ def test_run_kraken_tl_parity_returns_metrics_modes_log_and_row(monkeypatch, tmp
 def test_run_at_tl_grid_preserves_separate_kraken_and_field_prt_logs(monkeypatch, tmp_path):
     from pyacoustics.solvers.kraken import tl_parity as kraken_tl_parity_module
 
+    generated_mode_configs = []
+
     class FakeExternalSolver:
-        def __init__(self, config, bin_path=None):
+        def __init__(self, config, bin_path=None, *, timeout_s=300.):
             self.bin_path = tmp_path
             self.calls = []
 
@@ -233,13 +241,18 @@ def test_run_at_tl_grid_preserves_separate_kraken_and_field_prt_logs(monkeypatch
                 (cwd_path / "kraken_tl_parity.shd").touch()
 
     monkeypatch.setattr(kraken_tl_parity_module, "ExternalSolver", FakeExternalSolver)
-    monkeypatch.setattr(kraken_tl_parity_module, "generate_at_kraken_env", lambda config, path: Path(path).write_text(""))
+    def write_mode_env(config, path):
+        generated_mode_configs.append(config)
+        Path(path).write_text("")
+
+    monkeypatch.setattr(kraken_tl_parity_module, "generate_at_kraken_env", write_mode_env)
     monkeypatch.setattr(kraken_tl_parity_module, "generate_at_field_flp", lambda config, path: Path(path).write_text(""))
 
     class FakeShade:
         pressure = np.array([[[1.0 + 0.0j, 0.5 + 0.0j], [0.25 + 0.0j, 0.125 + 0.0j]]])
         receiver_depths_m = np.array([10.0, 20.0])
         receiver_ranges_m = np.array([100.0, 200.0])
+        source_depths_m = np.array([50.0])
 
     monkeypatch.setattr(
         kraken_tl_parity_module,
@@ -254,6 +267,26 @@ def test_run_at_tl_grid_preserves_separate_kraken_and_field_prt_logs(monkeypatch
     assert result.field_log.program == "Running FIELD"
     assert result.field_log.completed_without_errors
     assert result.field_log.receiver_range_count == 2
+    np.testing.assert_allclose(generated_mode_configs[0].geometry.receivers.depths[:-1],np.linspace(10.,20.,1001))
+    assert generated_mode_configs[0].geometry.receivers.depths[-1] == 50.0
+
+
+def test_run_at_tl_grid_requires_krakenc_for_complex_environment(monkeypatch, tmp_path):
+    from pyacoustics.solvers.kraken import tl_parity as kraken_tl_parity_module
+
+    class FakeExternalSolver:
+        def __init__(self, config, bin_path=None, *, timeout_s=300.):
+            self.bin_path = tmp_path
+
+        def is_available(self, exe_name):
+            return exe_name in {"kraken", "field"}
+
+    monkeypatch.setattr(kraken_tl_parity_module, "ExternalSolver", FakeExternalSolver)
+    config = _kraken_config()
+    config.environment.ssp.data[0].attenuation = 0.1
+
+    with pytest.raises(RuntimeError, match="krakenc executable"):
+        run_at_tl_grid(config, np.array([100.0]), np.array([50.0]))
 
 
 def test_run_kraken_benchmark_matrix_collects_reports_and_rows(monkeypatch):
@@ -303,6 +336,7 @@ def test_run_kraken_benchmark_matrix_collects_reports_and_rows(monkeypatch):
                 r_grid=np.array([250.0, 750.0]),
                 z_grid=np.array([25.0]),
                 at_bin_path="/ignored/bin",
+                thresholds=BenchmarkThresholds(max_values={"tl_mae_db": 0.2}),
             ),
         ),
         at_bin_path="/global/bin",
@@ -314,6 +348,7 @@ def test_run_kraken_benchmark_matrix_collects_reports_and_rows(monkeypatch):
         {
             "case": "default-grid",
             "tl_mae_db": 0.1,
+            "benchmark_threshold_source": "suite",
             "passed": False,
             "failure_count": 1,
             "failures": "tl_mae_db=0.1 > 0.05",
@@ -321,9 +356,10 @@ def test_run_kraken_benchmark_matrix_collects_reports_and_rows(monkeypatch):
         {
             "case": "explicit-grid",
             "tl_mae_db": 0.1,
-            "passed": False,
-            "failure_count": 1,
-            "failures": "tl_mae_db=0.1 > 0.05",
+            "benchmark_threshold_source": "case",
+            "passed": True,
+            "failure_count": 0,
+            "failures": None,
         },
     )
     assert calls[0]["case_name"] == "default-grid"
@@ -446,6 +482,404 @@ def test_kraken_mode_summary_compares_native_and_prt(tmp_path):
     assert np.isclose(metrics.attenuation_max_error_1pm, 0.000012 - 0.19e-4)
     assert np.isclose(metrics.phase_speed_min_error_mps, 1500.0 - 1500.631428)
     assert np.isclose(metrics.phase_speed_max_error_mps, 1506.0 - 1505.710878)
+
+
+def test_kraken_mode_comparison_matches_complex_shapes_independent_of_phase_and_scale():
+    native_modes = np.array(
+        [
+            [1.0 + 0.0j, 0.5 + 0.5j, 0.0 + 1.0j],
+            [0.0 + 1.0j, 0.5 - 0.5j, 1.0 + 0.0j],
+        ]
+    )
+    native_result = {
+        "wavenumbers": np.array([1.2 + 0.002j, 1.0 + 0.001j]),
+        "modes": native_modes,
+        "z_bins_mod": np.array([0.0, 50.0, 100.0]),
+    }
+    at_mode_data = KrakenATModeData(
+        # AT mode order follows increasing real wavenumber in this fixture.
+        modes=np.conj(np.array([3.0j * native_modes[1], -2.0j * native_modes[0]])),
+        z_bins_m=np.array([0.0, 50.0, 100.0]),
+        wavenumbers_1pm=np.array([1.0 - 0.001j, 1.2 - 0.002j]),
+    )
+
+    metrics = compare_native_modes_to_at_mod(native_result, at_mode_data)
+
+    assert metrics.native_mode_count == 2
+    assert metrics.at_mode_count == 2
+    assert metrics.mode_count_delta == 0
+    assert metrics.matched_mode_count == 2
+    assert metrics.wavenumber_mae_1pm == pytest.approx(0.0)
+    assert metrics.attenuation_mae_1pm == pytest.approx(0.0)
+    assert metrics.mode_shape_overlap_mean == pytest.approx(1.0)
+    assert metrics.mode_shape_overlap_min == pytest.approx(1.0)
+    assert metrics.phase_normalized_shape_error_mean == pytest.approx(0.0)
+    assert metrics.phase_normalized_shape_error_max == pytest.approx(0.0)
+
+
+def test_kraken_mode_comparison_prefers_mod_counts_over_single_frequency_prt_summary():
+    native_result = {
+        "wavenumbers": np.array([1.0 + 0.001j, 1.2 + 0.002j]),
+        "modes": np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128),
+        "z_bins_mod": np.array([0.0, 100.0]),
+    }
+    at_mode_data = KrakenATModeData(
+        modes=np.conj(native_result["modes"]),
+        z_bins_m=np.array([0.0, 100.0]),
+        wavenumbers_1pm=np.array([1.0 - 0.001j, 1.2 - 0.002j]),
+    )
+    first_frequency_log = ATPRTLog(Path("broadband.prt"), "", [], [], [], mode_count=1)
+
+    metrics = compare_native_modes_to_at_mod(native_result, at_mode_data, at_log=first_frequency_log)
+
+    assert metrics.native_mode_count == 2
+    assert metrics.at_mode_count == 2
+    assert metrics.mode_count_delta == 0
+
+
+def test_kraken_mode_comparison_uses_at_tabulation_depths():
+    native_result = {
+        "wavenumbers": np.array([1.0 + 0.001j]),
+        "modes": np.array([[1.0, 2.0, 4.0, 8.0, 16.0]], dtype=np.complex128),
+        "z_bins_mod": np.array([0.0, 25.0, 50.0, 75.0, 100.0]),
+    }
+    at_mode_data = KrakenATModeData(
+        modes=np.array([[1.0, 4.0, 16.0]], dtype=np.complex128),
+        z_bins_m=np.array([0.0, 50.0, 100.0]),
+        wavenumbers_1pm=np.array([1.0 - 0.001j]),
+    )
+
+    metrics = compare_native_modes_to_at_mod(native_result, at_mode_data)
+
+    assert metrics.wavenumber_mae_1pm == pytest.approx(0.0)
+    assert metrics.attenuation_mae_1pm == pytest.approx(0.0)
+    assert metrics.mode_shape_overlap_mean == pytest.approx(1.0)
+    assert metrics.phase_normalized_shape_error_mean == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("case_name", [
+    "kraken-nearfield-acoustic-halfspace-grid",
+    "kraken-extreme-nearfield-acoustic-halfspace-grid",
+])
+def test_kraken_nearfield_presets_pass_original_thresholds_after_export_budget_fix(case_name):
+    at_bin = os.environ.get("AT_BIN_PATH")
+    if not at_bin:
+        pytest.skip("AT_BIN_PATH is not set")
+    bin_path = Path(at_bin)
+    if not all(any((bin_path / name).exists() for name in names)
+               for names in (("kraken", "kraken.exe"), ("field", "field.exe"))):
+        pytest.skip("AT Kraken/Field executables are not available")
+    case = next(c for c in canonical_kraken_benchmark_cases() if c.name == case_name)
+    matrix = run_kraken_benchmark_matrix([case], at_bin_path=bin_path)
+    row = matrix.rows[0]
+    assert case.config.solver.n_mesh_points == 1000
+    assert case.config.solver.mesh_multiplier == [1, 2]
+    assert row["benchmark_threshold_source"] == "case"
+    assert row["passed"], row["failures"]
+    assert row["mode_count_delta"] == 0
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    ["kraken-lossy-elastic-bottom-grid", "kraken-layered-lossy-elastic-grid"],
+)
+def test_kraken_complex_layered_modes_match_at_when_available(case_name):
+    at_bin = os.environ.get("AT_BIN_PATH")
+    if not at_bin:
+        pytest.skip("AT_BIN_PATH is not set")
+    bin_path = Path(at_bin)
+    has_kraken = any(
+        (bin_path / executable).exists()
+        for executable in ("kraken", "kraken.exe", "krakenc", "krakenc.exe")
+    )
+    has_field = any((bin_path / executable).exists() for executable in ("field", "field.exe"))
+    if not (has_kraken and has_field):
+        pytest.skip("AT KRAKENC/Field executables are not available")
+
+    case = next(item for item in canonical_kraken_benchmark_cases() if item.name == case_name)
+    report = run_kraken_tl_parity(
+        case.config,
+        case.r_grid,
+        case.z_grid,
+        at_bin_path=bin_path,
+        case_name=case_name,
+    )
+    modes = report.mode_metrics
+
+    assert report.tl_metrics.sample_count >= 6
+    assert report.tl_metrics.mae_db < 0.08
+    assert report.tl_metrics.p90_abs_db < 0.08
+    assert modes is not None
+    assert modes.mode_count_delta == 0
+    assert modes.matched_mode_count == modes.native_mode_count == modes.at_mode_count
+    assert modes.wavenumber_mae_1pm is not None and modes.wavenumber_mae_1pm < 3.0e-5
+    assert modes.attenuation_mae_1pm is not None and modes.attenuation_mae_1pm < 2.0e-6
+    assert modes.mode_shape_overlap_mean is not None and modes.mode_shape_overlap_mean > 0.999
+    assert modes.phase_normalized_shape_error_max is not None
+    assert modes.phase_normalized_shape_error_max < 1.0e-3
+
+
+def test_kraken_broadband_modes_and_tl_match_at_when_available():
+    at_bin = os.environ.get("AT_BIN_PATH")
+    if not at_bin:
+        pytest.skip("AT_BIN_PATH is not set")
+    bin_path = Path(at_bin)
+    if not all(any((bin_path / name).exists() for name in names) for names in (("kraken", "kraken.exe"), ("field", "field.exe"))):
+        pytest.skip("AT Kraken/Field executables are not available")
+
+    config = _kraken_config()
+    config.solver.n_mesh_points = 400
+    config.solver.frequencies_hz = [80.0, 120.0, 200.0]
+    r_grid = np.array([100.0, 500.0, 1000.0])
+    z_grid = np.array([10.0, 50.0, 90.0])
+
+    broadband = run_kraken_broadband_tl_parity(
+        config,
+        r_grid,
+        z_grid,
+        at_bin_path=bin_path,
+        case_name="pekeris-broadband",
+    )
+
+    np.testing.assert_allclose(broadband.frequencies_hz, [80.0, 120.0, 200.0])
+    assert len(broadband.reports) == 3
+    for report in broadband.reports:
+        assert report.tl_metrics.sample_count == 9
+        assert report.tl_metrics.mae_db < 0.1
+        assert report.tl_metrics.p90_abs_db < 0.2
+        assert report.mode_metrics is not None
+        assert report.mode_metrics.matched_mode_count == report.mode_metrics.native_mode_count
+        assert report.mode_metrics.wavenumber_mae_1pm is not None
+        assert report.mode_metrics.wavenumber_mae_1pm < 2.5e-5
+        assert report.mode_metrics.mode_shape_overlap_mean is not None
+        assert report.mode_metrics.mode_shape_overlap_mean > 0.999
+
+
+def test_kraken_layered_lossy_elastic_broadband_matches_at_when_available():
+    at_bin = os.environ.get("AT_BIN_PATH")
+    if not at_bin:
+        pytest.skip("AT_BIN_PATH is not set")
+    bin_path = Path(at_bin)
+    if not all(any((bin_path / name).exists() for name in names) for names in (("kraken", "kraken.exe", "krakenc", "krakenc.exe"), ("field", "field.exe"))):
+        pytest.skip("AT KRAKENC/Field executables are not available")
+
+    case = next(
+        item
+        for item in canonical_kraken_benchmark_cases()
+        if item.name == "kraken-layered-lossy-elastic-grid"
+    )
+    config = deepcopy(case.config)
+    config.solver.n_mesh_points = 2400
+    config.solver.mesh_multiplier = [1, 2]
+    config.solver.frequencies_hz = [80.0, 120.0, 200.0]
+
+    broadband = run_kraken_broadband_tl_parity(
+        config,
+        case.r_grid,
+        case.z_grid,
+        at_bin_path=bin_path,
+        case_name="layered-lossy-elastic-broadband",
+    )
+
+    np.testing.assert_allclose(broadband.frequencies_hz, [80.0, 120.0, 200.0])
+    assert len(broadband.reports) == 3
+    for report in broadband.reports:
+        modes = report.mode_metrics
+        assert report.tl_metrics.sample_count == 9
+        assert report.tl_metrics.mae_db < 0.1
+        assert report.tl_metrics.p90_abs_db < 0.2
+        assert modes is not None
+        assert modes.mode_count_delta == 0
+        assert modes.matched_mode_count == modes.native_mode_count == modes.at_mode_count
+        assert modes.wavenumber_mae_1pm is not None and modes.wavenumber_mae_1pm < 5.0e-6
+        assert modes.mode_shape_overlap_mean is not None and modes.mode_shape_overlap_mean > 0.99
+
+
+@pytest.mark.parametrize(
+    ("field_option", "source_beam_pattern"),
+    [
+        ("RA", None),
+        ("XA", None),
+        ("SA", None),
+        ("RA", [(-90.0, -3.0), (90.0, -3.0)]),
+        ("RA I", None),
+    ],
+)
+def test_kraken_adiabatic_modes_and_tl_match_at_when_available(field_option, source_beam_pattern):
+    at_bin = os.environ.get("AT_BIN_PATH")
+    if not at_bin:
+        pytest.skip("AT_BIN_PATH is not set")
+    bin_path = Path(at_bin)
+    if not all(any((bin_path / name).exists() for name in names) for names in (("kraken", "kraken.exe"), ("field", "field.exe"))):
+        pytest.skip("AT Kraken/Field executables are not available")
+
+    config = _kraken_config()
+    config.solver.n_mesh_points = 400
+    config.solver.mesh_multiplier = [1, 2]
+    config.solver.field_option = field_option
+    config.geometry.source.beam_pattern = source_beam_pattern
+    config.solver.field_profile_ranges_km = [0.0, 5.0]
+    second_environment = deepcopy(config.environment)
+    for layer in second_environment.ssp.data:
+        layer.c += 12.0
+    config.solver.field_profile_environments = [deepcopy(config.environment), second_environment]
+
+    report = run_kraken_tl_parity(
+        config,
+        np.linspace(100.0, 10000.0, 31),
+        np.array([20.0, 50.0, 80.0]),
+        at_bin_path=bin_path,
+        case_name=(
+            f"pekeris-adiabatic-multimode-{field_option.lower().replace(' ', '')}"
+            f"{'-pattern' if source_beam_pattern is not None else ''}"
+        ),
+    )
+
+    assert len(report.at_result.mode_data_by_profile) == 2
+    assert all(len(profile) == 1 for profile in report.at_result.mode_data_by_profile)
+    assert report.tl_metrics.sample_count == 93
+    assert report.tl_metrics.mae_db < 0.01
+    assert report.tl_metrics.p90_abs_db < 0.01
+    assert report.mode_metrics is not None
+    assert report.mode_metrics.matched_mode_count == 6
+
+
+@pytest.mark.parametrize("field_option", ("RC", "XC", "SC"))
+def test_kraken_coupled_modes_and_tl_match_at_when_available(field_option):
+    at_bin = os.environ.get("AT_BIN_PATH")
+    if not at_bin:
+        pytest.skip("AT_BIN_PATH is not set")
+    bin_path = Path(at_bin)
+    if not all(any((bin_path / name).exists() for name in names) for names in (("kraken", "kraken.exe"), ("field", "field.exe"))):
+        pytest.skip("AT Kraken/Field executables are not available")
+
+    config = _kraken_config()
+    config.solver.n_mesh_points = 400
+    config.solver.mesh_multiplier = [1, 2]
+    config.solver.field_option = field_option
+    config.solver.field_profile_ranges_km = [0.0, 5.0]
+    second_environment = deepcopy(config.environment)
+    for layer in second_environment.ssp.data:
+        layer.c += 12.0
+    config.solver.field_profile_environments = [deepcopy(config.environment), second_environment]
+
+    report = run_kraken_tl_parity(
+        config,
+        np.linspace(100.0, 10000.0, 31),
+        np.array([20.0, 50.0, 80.0]),
+        at_bin_path=bin_path,
+        case_name=f"pekeris-coupled-multimode-{field_option.lower()}",
+    )
+
+    assert len(report.at_result.mode_data_by_profile) == 2
+    assert all(len(profile) == 1 and profile[0].z_bins_m.size == 401 for profile in report.at_result.mode_data_by_profile)
+    assert report.tl_metrics.sample_count == 93
+    assert report.tl_metrics.mae_db < 0.01
+    assert report.tl_metrics.p90_abs_db < 0.01
+
+
+def test_kraken_coupled_source_beam_pattern_matches_at_when_available():
+    at_bin = os.environ.get("AT_BIN_PATH")
+    if not at_bin:
+        pytest.skip("AT_BIN_PATH is not set")
+    bin_path = Path(at_bin)
+    if not all(any((bin_path / name).exists() for name in names) for names in (("kraken", "kraken.exe"), ("field", "field.exe"))):
+        pytest.skip("AT Kraken/Field executables are not available")
+
+    config = _kraken_config()
+    config.solver.n_mesh_points = 400
+    config.solver.mesh_multiplier = [1, 2]
+    config.solver.field_option = "RC"
+    config.geometry.source.beam_pattern = [(-90.0, -3.0), (90.0, -3.0)]
+    config.solver.field_profile_ranges_km = [0.0, 5.0]
+    second_environment = deepcopy(config.environment)
+    for layer in second_environment.ssp.data:
+        layer.c += 12.0
+    config.solver.field_profile_environments = [deepcopy(config.environment), second_environment]
+
+    report = run_kraken_tl_parity(
+        config,
+        np.linspace(100.0, 10000.0, 31),
+        np.array([20.0, 50.0, 80.0]),
+        at_bin_path=bin_path,
+        case_name="pekeris-coupled-multimode-pattern",
+    )
+
+    assert report.tl_metrics.sample_count == 93
+    assert report.tl_metrics.mae_db < 0.01
+    assert report.tl_metrics.p90_abs_db < 0.01
+
+
+def test_kraken_coupled_acoustic_halfspace_depth_change_matches_at_when_available():
+    at_bin = os.environ.get("AT_BIN_PATH")
+    if not at_bin:
+        pytest.skip("AT_BIN_PATH is not set")
+    bin_path = Path(at_bin)
+    if not all(any((bin_path / name).exists() for name in names) for names in (("kraken", "kraken.exe"), ("field", "field.exe"))):
+        pytest.skip("AT Kraken/Field executables are not available")
+
+    config = _kraken_config()
+    config.solver.n_mesh_points = 400
+    config.solver.mesh_multiplier = [1, 2]
+    config.solver.field_option = "RC"
+    config.environment.bottom.type = "acousto-elastic"
+    config.environment.bottom.c_p = 1700.0
+    config.environment.bottom.density = 1.5
+    config.solver.field_profile_ranges_km = [0.0, 5.0]
+    deeper_profile = deepcopy(config.environment)
+    deeper_profile.bottom.depth = 120.0
+    deeper_profile.ssp.data[-1].depth = 120.0
+    for layer in deeper_profile.ssp.data:
+        layer.c += 12.0
+    config.solver.field_profile_environments = [deepcopy(config.environment), deeper_profile]
+
+    report = run_kraken_tl_parity(
+        config,
+        np.linspace(100.0, 10000.0, 31),
+        np.array([20.0, 50.0, 80.0]),
+        at_bin_path=bin_path,
+        case_name="pekeris-coupled-halfspace-depth-change",
+    )
+
+    assert [profile[0].z_bins_m[-1] for profile in report.at_result.mode_data_by_profile] == [100.0, 120.0]
+    assert report.tl_metrics.sample_count == 93
+    assert report.tl_metrics.mae_db < 0.05
+    assert report.tl_metrics.p90_abs_db < 0.1
+
+
+def test_kraken_coupled_acoustic_surface_variation_matches_at_when_available():
+    at_bin = os.environ.get("AT_BIN_PATH")
+    if not at_bin:
+        pytest.skip("AT_BIN_PATH is not set")
+    bin_path = Path(at_bin)
+    if not all(any((bin_path / name).exists() for name in names) for names in (("kraken", "kraken.exe"), ("field", "field.exe"))):
+        pytest.skip("AT Kraken/Field executables are not available")
+
+    config = _kraken_config()
+    config.solver.n_mesh_points = 400
+    config.solver.mesh_multiplier = [1, 2]
+    config.solver.phase_speed_limits = (1450.0, 2200.0)
+    config.solver.field_option = "RC"
+    config.environment.surface = BoundaryCondition(
+        type="acousto-elastic", depth=0.0, c_p=2000.0, density=1.2
+    )
+    config.solver.field_profile_ranges_km = [0.0, 5.0]
+    second_environment = deepcopy(config.environment)
+    second_environment.surface.c_p = 2100.0
+    config.solver.field_profile_environments = [deepcopy(config.environment), second_environment]
+
+    report = run_kraken_tl_parity(
+        config,
+        np.linspace(100.0, 10000.0, 31),
+        np.array([20.0, 50.0, 80.0]),
+        at_bin_path=bin_path,
+        case_name="pekeris-coupled-acoustic-surface-variation",
+    )
+
+    assert len(report.at_result.mode_data_by_profile) == 2
+    assert report.tl_metrics.sample_count == 93
+    assert report.tl_metrics.mae_db < 0.1
+    assert report.tl_metrics.p90_abs_db < 0.3
 
 
 def test_kraken_benchmark_row_flattens_metrics_and_prt_status(tmp_path):

@@ -1,0 +1,29 @@
+# Git and metadata
+.git/
+.gitignore
+.gitattributes
+.DS_Store
+
+# Virtual environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Local large data and logs
+reports/
+scratch/
+downloads/
+archive/
+tmp/

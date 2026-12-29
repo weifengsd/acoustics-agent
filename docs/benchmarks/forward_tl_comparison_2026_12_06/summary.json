@@ -1,0 +1,986 @@
+{
+  "catalog": {
+    "bellhop": [
+      "ray/beam",
+      "PyBellhop",
+      "common fluid scene"
+    ],
+    "kraken": [
+      "normal modes",
+      "PyKraken + Field",
+      "common fluid scene"
+    ],
+    "snap": [
+      "normal modes",
+      "SNAP continued fluid bound poles",
+      "common fluid scene; no continuum"
+    ],
+    "snaprd": [
+      "adiabatic modes",
+      "SNAP sector modes + SNAPRD",
+      "common RI bound-pole scene"
+    ],
+    "prosim": [
+      "adiabatic modes",
+      "SNAPRD fallback",
+      "common fluid scene"
+    ],
+    "ramgeo": [
+      "parabolic equation",
+      "RAMGeo Pade PE",
+      "common fluid scene"
+    ],
+    "oast": [
+      "wavenumber integration",
+      "OAST fluid Green function",
+      "common c-linear midpoint mesh; exact Bessel pressure"
+    ],
+    "gama": [
+      "ray/modal hybrid",
+      "GAMA regular/direct-turn/mixed-turn rays",
+      "common fluid ray families; legacy modal fallback remains separate"
+    ],
+    "orca": [
+      "complex normal modes",
+      "ORCA complex-fluid compatibility / shared OAST spectrum",
+      "common fluid spectral branch; legacy elastic/modal paths separate"
+    ],
+    "oasr": [
+      "reflection",
+      "OASES reflectivity",
+      "reflection loss in dB, not propagation TL"
+    ],
+    "popp": [
+      "reverberation",
+      "POPP",
+      "reverberation level in dB, not propagation TL"
+    ],
+    "tpem": [
+      "electromagnetic PE",
+      "TPEM",
+      "EM field, negative path loss or clutter; not acoustic TL"
+    ],
+    "bellhop3d": [
+      "3D ray/beam",
+      "PyBellhop3D",
+      "canonical C/I/S 7-axis native adapter"
+    ],
+    "field3d": [
+      "3D modal synthesis",
+      "external AT",
+      "external only"
+    ]
+  },
+  "providers": {
+    "bellhop": [
+      "native",
+      "at"
+    ],
+    "kraken": [
+      "native",
+      "at"
+    ],
+    "snap": [
+      "native"
+    ],
+    "snaprd": [
+      "native"
+    ],
+    "prosim": [
+      "native"
+    ],
+    "ramgeo": [
+      "native"
+    ],
+    "oast": [
+      "native"
+    ],
+    "orca": [
+      "native"
+    ],
+    "gama": [
+      "native"
+    ],
+    "bellhop3d": [
+      "native",
+      "at"
+    ]
+  },
+  "experimental_weak_helpers": [
+    "weak_depth",
+    "weak_field",
+    "weak_open",
+    "weak_contour",
+    "weak_condensed",
+    "weak_condensed_parallel"
+  ],
+  "scenes": {
+    "pekeris100": {
+      "bellhop_native": {
+        "status": "ok",
+        "label": "bellhop[native]",
+        "model": "bellhop",
+        "provider": "native",
+        "controls": {
+          "beams": 1001,
+          "step_m": 50.0
+        },
+        "runtime_s": 3.8979,
+        "finite_fraction": 1.0,
+        "tl_median_db": 64.61102781605598,
+        "tl_min_db": 45.724048026162755,
+        "tl_max_db": 97.54429446621202
+      },
+      "kraken_native": {
+        "status": "ok",
+        "label": "kraken[native]",
+        "model": "kraken",
+        "provider": "native",
+        "controls": {
+          "depth_step_m": 0.5,
+          "max_modes": 1000,
+          "phase_speed_limits": [
+            1500.0,
+            20000.0
+          ],
+          "radial_transform": "hankel"
+        },
+        "runtime_s": 0.5916,
+        "finite_fraction": 1.0,
+        "tl_median_db": 64.67478938777666,
+        "tl_min_db": 45.64051313231414,
+        "tl_max_db": 90.7651434412179
+      },
+      "snap_native": {
+        "status": "ok",
+        "label": "snap[native]",
+        "model": "snap",
+        "provider": "native",
+        "controls": {
+          "depth_step_m": 1.0,
+          "max_modes": 1000,
+          "scan_points": 2000
+        },
+        "runtime_s": 0.6588,
+        "finite_fraction": 1.0,
+        "tl_median_db": 64.74127720505709,
+        "tl_min_db": 46.49832866179988,
+        "tl_max_db": 90.72360445531476
+      },
+      "snaprd_native": {
+        "status": "ok",
+        "label": "snaprd[native]",
+        "model": "snaprd",
+        "provider": "native",
+        "controls": {
+          "depth_step_m": 1.0,
+          "max_modes": 1000,
+          "scan_points": 2000
+        },
+        "runtime_s": 0.6363,
+        "finite_fraction": 1.0,
+        "tl_median_db": 64.74127720505709,
+        "tl_min_db": 46.49832866179988,
+        "tl_max_db": 90.72360445531476
+      },
+      "prosim_native": {
+        "status": "ok",
+        "label": "prosim[native]",
+        "model": "prosim",
+        "provider": "native",
+        "controls": {
+          "depth_step_m": 1.0,
+          "max_modes": 1000,
+          "scan_points": 2000
+        },
+        "runtime_s": 0.642,
+        "finite_fraction": 1.0,
+        "tl_median_db": 64.74127720505709,
+        "tl_min_db": 46.49832866179988,
+        "tl_max_db": 90.72360445531476
+      },
+      "ramgeo_native": {
+        "status": "ok",
+        "label": "ramgeo[native]",
+        "model": "ramgeo",
+        "provider": "native",
+        "controls": {
+          "depth_step_m": 1.25,
+          "range_step_m": 50.0,
+          "pade_terms": 20,
+          "bottom_padding_m": 2000.0,
+          "interface_scheme": "nodal-fluid",
+          "pade_precision": "extended",
+          "startup_range_step_m": 3.125,
+          "startup_range_m": 10000.0
+        },
+        "runtime_s": 1.7952,
+        "finite_fraction": 1.0,
+        "tl_median_db": 64.69399307966617,
+        "tl_min_db": 45.642700187289186,
+        "tl_max_db": 90.9116513838187
+      },
+      "oast_native": {
+        "status": "ok",
+        "label": "oast[native]",
+        "model": "oast",
+        "provider": "native",
+        "controls": {
+          "samples": 65536,
+          "depth_step_m": 5.0,
+          "minimum_phase_speed_mps": 1000.0,
+          "taper_fraction": 0.1,
+          "radial_transform": "bessel",
+          "depth_kernel": "numpy"
+        },
+        "runtime_s": 2.2044,
+        "finite_fraction": 1.0,
+        "tl_median_db": 64.67540021828457,
+        "tl_min_db": 45.64167362111433,
+        "tl_max_db": 90.7237148923452
+      },
+      "orca_native": {
+        "status": "ok",
+        "label": "orca[native]",
+        "model": "orca",
+        "provider": "native",
+        "controls": {
+          "samples": 65536,
+          "depth_step_m": 5.0,
+          "minimum_phase_speed_mps": 1000.0,
+          "taper_fraction": 0.1,
+          "radial_transform": "bessel",
+          "depth_kernel": "numpy"
+        },
+        "runtime_s": 2.2177,
+        "finite_fraction": 1.0,
+        "tl_median_db": 64.67540021828457,
+        "tl_min_db": 45.64167362111433,
+        "tl_max_db": 90.7237148923452
+      },
+      "gama_native": {
+        "status": "ok",
+        "label": "gama[native]",
+        "model": "gama",
+        "provider": "native",
+        "controls": {},
+        "runtime_s": 0.0266,
+        "finite_fraction": 1.0,
+        "tl_median_db": 64.60136234946668,
+        "tl_min_db": 45.724835800346845,
+        "tl_max_db": 96.25588596943552
+      },
+      "bellhop_at": {
+        "status": "ok",
+        "label": "bellhop[at]",
+        "model": "bellhop",
+        "provider": "at",
+        "controls": {
+          "beams": 1001,
+          "step_m": 50.0,
+          "receiver_grid_policy": "literal",
+          "at_bin_path": "$AT_BIN_PATH"
+        },
+        "runtime_s": 0.0856,
+        "finite_fraction": 1.0,
+        "tl_median_db": 64.64298832753829,
+        "tl_min_db": 45.6644344836354,
+        "tl_max_db": 92.42042806913858
+      },
+      "kraken_at": {
+        "status": "ok",
+        "label": "kraken[at]",
+        "model": "kraken",
+        "provider": "at",
+        "controls": {
+          "depth_step_m": 0.5,
+          "max_modes": 1000,
+          "phase_speed_limits": [
+            1500.0,
+            20000.0
+          ],
+          "at_bin_path": "$AT_BIN_PATH"
+        },
+        "runtime_s": 0.0337,
+        "finite_fraction": 1.0,
+        "tl_median_db": 64.67446639773974,
+        "tl_min_db": 45.64029304325048,
+        "tl_max_db": 90.752886524681
+      },
+      "bellhop3d_native": {
+        "status": "ok",
+        "label": "bellhop3d[native]",
+        "model": "bellhop3d",
+        "provider": "native",
+        "controls": {
+          "elevation_angles": [
+            -80.0,
+            80.0
+          ],
+          "azimuth_angles": [
+            -5.0,
+            5.0
+          ],
+          "num_elevation_beams": 1001,
+          "num_azimuth_beams": 41,
+          "receiver_bearings": [
+            0.0
+          ],
+          "step_size": 50.0
+        },
+        "runtime_s": 29.0604,
+        "finite_fraction": 1.0,
+        "tl_median_db": 65.29590232380417,
+        "tl_min_db": 45.802164058813815,
+        "tl_max_db": 105.36113048431375
+      },
+      "bellhop3d_at": {
+        "status": "ok",
+        "label": "bellhop3d[at]",
+        "model": "bellhop3d",
+        "provider": "at",
+        "controls": {
+          "elevation_angles": [
+            -80.0,
+            80.0
+          ],
+          "azimuth_angles": [
+            -5.0,
+            5.0
+          ],
+          "num_elevation_beams": 1001,
+          "num_azimuth_beams": 41,
+          "receiver_bearings": [
+            0.0
+          ],
+          "step_size": 50.0,
+          "at_bin_path": "$AT_BIN_PATH"
+        },
+        "runtime_s": 1.1278,
+        "finite_fraction": 1.0,
+        "tl_median_db": 65.26108367192583,
+        "tl_min_db": 45.7818033630684,
+        "tl_max_db": 104.14620441527612
+      }
+    },
+    "munk50": {
+      "bellhop_native": {
+        "status": "ok",
+        "label": "bellhop[native]",
+        "model": "bellhop",
+        "provider": "native",
+        "controls": {
+          "beams": 2001,
+          "step_m": 25.0,
+          "beam_batch_size": 200
+        },
+        "runtime_s": 8.5547,
+        "finite_fraction": 1.0,
+        "tl_median_db": 83.96000196423559,
+        "tl_min_db": 54.49828916089885,
+        "tl_max_db": 118.35423971810275
+      },
+      "kraken_native": {
+        "status": "ok",
+        "label": "kraken[native]",
+        "model": "kraken",
+        "provider": "native",
+        "controls": {
+          "depth_step_m": 1.0,
+          "max_modes": 1000,
+          "phase_speed_limits": [
+            1490.0,
+            10000.0
+          ],
+          "radial_transform": "hankel"
+        },
+        "runtime_s": 2.3094,
+        "finite_fraction": 1.0,
+        "tl_median_db": 84.68381175778,
+        "tl_min_db": 54.26065312166411,
+        "tl_max_db": 109.80054063130042
+      },
+      "snap_native": {
+        "status": "ok",
+        "label": "snap[native]",
+        "model": "snap",
+        "provider": "native",
+        "controls": {
+          "depth_step_m": 10.0,
+          "max_modes": 1000,
+          "scan_points": 2000
+        },
+        "runtime_s": 2.1804,
+        "finite_fraction": 1.0,
+        "tl_median_db": 84.82416748860444,
+        "tl_min_db": 55.0147390579431,
+        "tl_max_db": 117.86388703018957
+      },
+      "snaprd_native": {
+        "status": "ok",
+        "label": "snaprd[native]",
+        "model": "snaprd",
+        "provider": "native",
+        "controls": {
+          "depth_step_m": 10.0,
+          "max_modes": 1000,
+          "scan_points": 2000
+        },
+        "runtime_s": 2.1962,
+        "finite_fraction": 1.0,
+        "tl_median_db": 84.82416748860444,
+        "tl_min_db": 55.0147390579431,
+        "tl_max_db": 117.86388703018957
+      },
+      "prosim_native": {
+        "status": "ok",
+        "label": "prosim[native]",
+        "model": "prosim",
+        "provider": "native",
+        "controls": {
+          "depth_step_m": 10.0,
+          "max_modes": 1000,
+          "scan_points": 2000
+        },
+        "runtime_s": 2.1965,
+        "finite_fraction": 1.0,
+        "tl_median_db": 84.82416748860444,
+        "tl_min_db": 55.0147390579431,
+        "tl_max_db": 117.86388703018957
+      },
+      "ramgeo_native": {
+        "status": "ok",
+        "label": "ramgeo[native]",
+        "model": "ramgeo",
+        "provider": "native",
+        "controls": {
+          "depth_step_m": 1.25,
+          "range_step_m": 50.0,
+          "pade_terms": 20,
+          "bottom_padding_m": 2000.0,
+          "interface_scheme": "nodal-fluid",
+          "pade_precision": "extended",
+          "startup_range_step_m": 3.125,
+          "startup_range_m": 10000.0
+        },
+        "runtime_s": 6.4097,
+        "finite_fraction": 1.0,
+        "tl_median_db": 84.70254088792721,
+        "tl_min_db": 54.202661189777885,
+        "tl_max_db": 109.73034253485208
+      },
+      "oast_native": {
+        "status": "ok",
+        "label": "oast[native]",
+        "model": "oast",
+        "provider": "native",
+        "controls": {
+          "samples": 65536,
+          "depth_step_m": 5.0,
+          "minimum_phase_speed_mps": 1000.0,
+          "taper_fraction": 0.1,
+          "radial_transform": "bessel",
+          "vertical_root_storage": "streamed",
+          "reuse_depth_states": true,
+          "depth_kernel": "numpy"
+        },
+        "runtime_s": 4.3854,
+        "finite_fraction": 1.0,
+        "tl_median_db": 84.69317754954567,
+        "tl_min_db": 54.20469336778719,
+        "tl_max_db": 109.69633789455492
+      },
+      "orca_native": {
+        "status": "ok",
+        "label": "orca[native]",
+        "model": "orca",
+        "provider": "native",
+        "controls": {
+          "samples": 65536,
+          "depth_step_m": 5.0,
+          "minimum_phase_speed_mps": 1000.0,
+          "taper_fraction": 0.1,
+          "radial_transform": "bessel",
+          "vertical_root_storage": "streamed",
+          "reuse_depth_states": true,
+          "depth_kernel": "numpy"
+        },
+        "runtime_s": 4.4131,
+        "finite_fraction": 1.0,
+        "tl_median_db": 84.69317754954567,
+        "tl_min_db": 54.20469336778719,
+        "tl_max_db": 109.69633789455492
+      },
+      "gama_native": {
+        "status": "ok",
+        "label": "gama[native]",
+        "model": "gama",
+        "provider": "native",
+        "controls": {},
+        "runtime_s": 2.9705,
+        "finite_fraction": 1.0,
+        "tl_median_db": 83.94196888489503,
+        "tl_min_db": 54.300729204987846,
+        "tl_max_db": 118.0608320551027
+      },
+      "bellhop_at": {
+        "status": "ok",
+        "label": "bellhop[at]",
+        "model": "bellhop",
+        "provider": "at",
+        "controls": {
+          "beams": 2001,
+          "step_m": 25.0,
+          "receiver_grid_policy": "literal",
+          "at_bin_path": "$AT_BIN_PATH"
+        },
+        "runtime_s": 0.8514,
+        "finite_fraction": 1.0,
+        "tl_median_db": 83.97064139973962,
+        "tl_min_db": 54.49664516680463,
+        "tl_max_db": 122.66888633440138
+      },
+      "kraken_at": {
+        "status": "ok",
+        "label": "kraken[at]",
+        "model": "kraken",
+        "provider": "at",
+        "controls": {
+          "depth_step_m": 1.0,
+          "max_modes": 1000,
+          "phase_speed_limits": [
+            1490.0,
+            10000.0
+          ],
+          "at_bin_path": "$AT_BIN_PATH"
+        },
+        "runtime_s": 0.2186,
+        "finite_fraction": 1.0,
+        "tl_median_db": 84.6607636847434,
+        "tl_min_db": 54.11348030290529,
+        "tl_max_db": 109.78390722813015
+      },
+      "bellhop3d_native": {
+        "status": "ok",
+        "label": "bellhop3d[native]",
+        "model": "bellhop3d",
+        "provider": "native",
+        "controls": {
+          "elevation_angles": [
+            -80.0,
+            80.0
+          ],
+          "azimuth_angles": [
+            -2.5,
+            2.5
+          ],
+          "num_elevation_beams": 1001,
+          "num_azimuth_beams": 21,
+          "receiver_bearings": [
+            0.0
+          ],
+          "step_size": 50.0
+        },
+        "runtime_s": 184.7829,
+        "finite_fraction": 1.0,
+        "tl_median_db": 84.7743137036783,
+        "tl_min_db": 54.59868441522326,
+        "tl_max_db": 108.77480867747188
+      },
+      "bellhop3d_at": {
+        "status": "ok",
+        "label": "bellhop3d[at]",
+        "model": "bellhop3d",
+        "provider": "at",
+        "controls": {
+          "elevation_angles": [
+            -80.0,
+            80.0
+          ],
+          "azimuth_angles": [
+            -2.5,
+            2.5
+          ],
+          "num_elevation_beams": 1001,
+          "num_azimuth_beams": 21,
+          "receiver_bearings": [
+            0.0
+          ],
+          "step_size": 50.0,
+          "at_bin_path": "$AT_BIN_PATH"
+        },
+        "runtime_s": 10.9814,
+        "finite_fraction": 1.0,
+        "tl_median_db": 84.80484641769416,
+        "tl_min_db": 54.60244888783642,
+        "tl_max_db": 108.85537468450666
+      }
+    }
+  },
+  "pairwise_metrics": [
+    {
+      "scene": "pekeris100",
+      "key": "bellhop_native",
+      "label": "bellhop[native]",
+      "runtime_s": 3.8979,
+      "tl_median_db": 64.61102781605598,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.583142260972771,
+      "vs_kraken_at_p95_db": 3.703740136819972,
+      "vs_kraken_at_rmse_db": 1.7454549061447633,
+      "vs_oast_median_db": 0.5958090480747309,
+      "vs_oast_p95_db": 3.784211448965229,
+      "vs_oast_rmse_db": 1.7672613892826756
+    },
+    {
+      "scene": "pekeris100",
+      "key": "kraken_native",
+      "label": "kraken[native]",
+      "runtime_s": 0.5916,
+      "tl_median_db": 64.67478938777666,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.0009458390922318927,
+      "vs_kraken_at_p95_db": 0.005855582541001069,
+      "vs_kraken_at_rmse_db": 0.0049573574682021315,
+      "vs_oast_median_db": 0.008791582434945155,
+      "vs_oast_p95_db": 0.05429906936633485,
+      "vs_oast_rmse_db": 0.02913740454257553
+    },
+    {
+      "scene": "pekeris100",
+      "key": "snap_native",
+      "label": "snap[native]",
+      "runtime_s": 0.6588,
+      "tl_median_db": 64.74127720505709,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.017730475520700395,
+      "vs_kraken_at_p95_db": 0.5379663882081475,
+      "vs_kraken_at_rmse_db": 0.5451122938326892,
+      "vs_oast_median_db": 0.0011794899357937538,
+      "vs_oast_p95_db": 0.5404567109359489,
+      "vs_oast_rmse_db": 0.5439193000617661
+    },
+    {
+      "scene": "pekeris100",
+      "key": "snaprd_native",
+      "label": "snaprd[native]",
+      "runtime_s": 0.6363,
+      "tl_median_db": 64.74127720505709,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.017730475520700395,
+      "vs_kraken_at_p95_db": 0.5379663882081475,
+      "vs_kraken_at_rmse_db": 0.5451122938326892,
+      "vs_oast_median_db": 0.0011794899357937538,
+      "vs_oast_p95_db": 0.5404567109359489,
+      "vs_oast_rmse_db": 0.5439193000617661
+    },
+    {
+      "scene": "pekeris100",
+      "key": "prosim_native",
+      "label": "prosim[native]",
+      "runtime_s": 0.642,
+      "tl_median_db": 64.74127720505709,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.017730475520700395,
+      "vs_kraken_at_p95_db": 0.5379663882081475,
+      "vs_kraken_at_rmse_db": 0.5451122938326892,
+      "vs_oast_median_db": 0.0011794899357937538,
+      "vs_oast_p95_db": 0.5404567109359489,
+      "vs_oast_rmse_db": 0.5439193000617661
+    },
+    {
+      "scene": "pekeris100",
+      "key": "ramgeo_native",
+      "label": "ramgeo[native]",
+      "runtime_s": 1.7952,
+      "tl_median_db": 64.69399307966617,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.0066763348792271415,
+      "vs_kraken_at_p95_db": 0.04173367173046287,
+      "vs_kraken_at_rmse_db": 0.02156112405006811,
+      "vs_oast_median_db": 0.01032131236021172,
+      "vs_oast_p95_db": 0.08063708390536846,
+      "vs_oast_rmse_db": 0.041552117358183226
+    },
+    {
+      "scene": "pekeris100",
+      "key": "oast_native",
+      "label": "oast[native]",
+      "runtime_s": 2.2044,
+      "tl_median_db": 64.67540021828457,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.008902833873023042,
+      "vs_kraken_at_p95_db": 0.05206252199474618,
+      "vs_kraken_at_rmse_db": 0.028894264027013745,
+      "vs_oast_median_db": 0.0,
+      "vs_oast_p95_db": 0.0,
+      "vs_oast_rmse_db": 0.0
+    },
+    {
+      "scene": "pekeris100",
+      "key": "orca_native",
+      "label": "orca[native]",
+      "runtime_s": 2.2177,
+      "tl_median_db": 64.67540021828457,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.008902833873023042,
+      "vs_kraken_at_p95_db": 0.05206252199474618,
+      "vs_kraken_at_rmse_db": 0.028894264027013745,
+      "vs_oast_median_db": 0.0,
+      "vs_oast_p95_db": 0.0,
+      "vs_oast_rmse_db": 0.0
+    },
+    {
+      "scene": "pekeris100",
+      "key": "gama_native",
+      "label": "gama[native]",
+      "runtime_s": 0.0266,
+      "tl_median_db": 64.60136234946668,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.5835720274558192,
+      "vs_kraken_at_p95_db": 3.713694025282004,
+      "vs_kraken_at_rmse_db": 1.7294966508356633,
+      "vs_oast_median_db": 0.5914117072750749,
+      "vs_oast_p95_db": 3.7663911188172174,
+      "vs_oast_rmse_db": 1.7515959359033382
+    },
+    {
+      "scene": "pekeris100",
+      "key": "bellhop_at",
+      "label": "bellhop[at]",
+      "runtime_s": 0.0856,
+      "tl_median_db": 64.64298832753829,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.5070144779222581,
+      "vs_kraken_at_p95_db": 2.955938359960668,
+      "vs_kraken_at_rmse_db": 1.5749364472080747,
+      "vs_oast_median_db": 0.5179258818998065,
+      "vs_oast_p95_db": 2.994691106431669,
+      "vs_oast_rmse_db": 1.5972068827855699
+    },
+    {
+      "scene": "pekeris100",
+      "key": "kraken_at",
+      "label": "kraken[at]",
+      "runtime_s": 0.0337,
+      "tl_median_db": 64.67446639773974,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.0,
+      "vs_kraken_at_p95_db": 0.0,
+      "vs_kraken_at_rmse_db": 0.0,
+      "vs_oast_median_db": 0.008902833873023042,
+      "vs_oast_p95_db": 0.05206252199474618,
+      "vs_oast_rmse_db": 0.028894264027013745
+    },
+    {
+      "scene": "pekeris100",
+      "key": "bellhop3d_native",
+      "label": "bellhop3d[native]",
+      "runtime_s": 29.0604,
+      "tl_median_db": 65.29590232380417,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.7841650898055121,
+      "vs_kraken_at_p95_db": 3.621866591774188,
+      "vs_kraken_at_rmse_db": 1.9491320829721,
+      "vs_oast_median_db": 0.7767405249846178,
+      "vs_oast_p95_db": 3.6509852792743542,
+      "vs_oast_rmse_db": 1.9671603754452995
+    },
+    {
+      "scene": "pekeris100",
+      "key": "bellhop3d_at",
+      "label": "bellhop3d[at]",
+      "runtime_s": 1.1278,
+      "tl_median_db": 65.26108367192583,
+      "scope": "full (3x196)",
+      "vs_kraken_at_median_db": 0.6949141157025984,
+      "vs_kraken_at_p95_db": 3.422789792423177,
+      "vs_kraken_at_rmse_db": 1.8134652060800456,
+      "vs_oast_median_db": 0.6993022394810495,
+      "vs_oast_p95_db": 3.484665138921479,
+      "vs_oast_rmse_db": 1.8316158781341527
+    },
+    {
+      "scene": "munk50",
+      "key": "bellhop_native",
+      "label": "bellhop[native]",
+      "runtime_s": 8.5547,
+      "tl_median_db": 83.96000196423559,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 0.9722681180700761,
+      "vs_kraken_at_p95_db": 7.829884206557694,
+      "vs_kraken_at_rmse_db": 3.9557535671813726,
+      "vs_oast_median_db": 0.9800345792346263,
+      "vs_oast_p95_db": 7.872130860659777,
+      "vs_oast_rmse_db": 3.9491191257296334
+    },
+    {
+      "scene": "munk50",
+      "key": "kraken_native",
+      "label": "kraken[native]",
+      "runtime_s": 2.3094,
+      "tl_median_db": 84.68381175778,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 0.005856202925329512,
+      "vs_kraken_at_p95_db": 0.037436129561356765,
+      "vs_kraken_at_rmse_db": 0.08158771144478842,
+      "vs_oast_median_db": 0.004716421804104698,
+      "vs_oast_p95_db": 0.04288759628856551,
+      "vs_oast_rmse_db": 0.045967225619003224
+    },
+    {
+      "scene": "munk50",
+      "key": "snap_native",
+      "label": "snap[native]",
+      "runtime_s": 2.1804,
+      "tl_median_db": 84.82416748860444,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 0.6907578557874672,
+      "vs_kraken_at_p95_db": 8.971971173663922,
+      "vs_kraken_at_rmse_db": 3.8761877304348133,
+      "vs_oast_median_db": 0.6941937830579548,
+      "vs_oast_p95_db": 8.958599661805685,
+      "vs_oast_rmse_db": 3.8774517171524625
+    },
+    {
+      "scene": "munk50",
+      "key": "snaprd_native",
+      "label": "snaprd[native]",
+      "runtime_s": 2.1962,
+      "tl_median_db": 84.82416748860444,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 0.6907578557874672,
+      "vs_kraken_at_p95_db": 8.971971173663922,
+      "vs_kraken_at_rmse_db": 3.8761877304348133,
+      "vs_oast_median_db": 0.6941937830579548,
+      "vs_oast_p95_db": 8.958599661805685,
+      "vs_oast_rmse_db": 3.8774517171524625
+    },
+    {
+      "scene": "munk50",
+      "key": "prosim_native",
+      "label": "prosim[native]",
+      "runtime_s": 2.1965,
+      "tl_median_db": 84.82416748860444,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 0.6907578557874672,
+      "vs_kraken_at_p95_db": 8.971971173663922,
+      "vs_kraken_at_rmse_db": 3.8761877304348133,
+      "vs_oast_median_db": 0.6941937830579548,
+      "vs_oast_p95_db": 8.958599661805685,
+      "vs_oast_rmse_db": 3.8774517171524625
+    },
+    {
+      "scene": "munk50",
+      "key": "ramgeo_native",
+      "label": "ramgeo[native]",
+      "runtime_s": 6.4097,
+      "tl_median_db": 84.70254088792721,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 0.009918894726467897,
+      "vs_kraken_at_p95_db": 0.07587128564144596,
+      "vs_kraken_at_rmse_db": 0.08576179174314853,
+      "vs_oast_median_db": 0.0033467861767633167,
+      "vs_oast_p95_db": 0.023636888727352777,
+      "vs_oast_rmse_db": 0.012844751783892164
+    },
+    {
+      "scene": "munk50",
+      "key": "oast_native",
+      "label": "oast[native]",
+      "runtime_s": 4.3854,
+      "tl_median_db": 84.69317754954567,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 0.008388600255770484,
+      "vs_kraken_at_p95_db": 0.06167831663063906,
+      "vs_kraken_at_rmse_db": 0.08837772167960715,
+      "vs_oast_median_db": 0.0,
+      "vs_oast_p95_db": 0.0,
+      "vs_oast_rmse_db": 0.0
+    },
+    {
+      "scene": "munk50",
+      "key": "orca_native",
+      "label": "orca[native]",
+      "runtime_s": 4.4131,
+      "tl_median_db": 84.69317754954567,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 0.008388600255770484,
+      "vs_kraken_at_p95_db": 0.06167831663063906,
+      "vs_kraken_at_rmse_db": 0.08837772167960715,
+      "vs_oast_median_db": 0.0,
+      "vs_oast_p95_db": 0.0,
+      "vs_oast_rmse_db": 0.0
+    },
+    {
+      "scene": "munk50",
+      "key": "gama_native",
+      "label": "gama[native]",
+      "runtime_s": 2.9705,
+      "tl_median_db": 83.94196888489503,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 0.9318533021809117,
+      "vs_kraken_at_p95_db": 7.872422710081175,
+      "vs_kraken_at_rmse_db": 3.9415356542156927,
+      "vs_oast_median_db": 0.9354696946740688,
+      "vs_oast_p95_db": 7.81829265165575,
+      "vs_oast_rmse_db": 3.9350471225414267
+    },
+    {
+      "scene": "munk50",
+      "key": "bellhop_at",
+      "label": "bellhop[at]",
+      "runtime_s": 0.8514,
+      "tl_median_db": 83.97064139973962,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 0.980503514897535,
+      "vs_kraken_at_p95_db": 7.875817399416834,
+      "vs_kraken_at_rmse_db": 4.006399734164033,
+      "vs_oast_median_db": 0.9931196890910741,
+      "vs_oast_p95_db": 7.855247749080786,
+      "vs_oast_rmse_db": 3.999974374129349
+    },
+    {
+      "scene": "munk50",
+      "key": "kraken_at",
+      "label": "kraken[at]",
+      "runtime_s": 0.2186,
+      "tl_median_db": 84.6607636847434,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 0.0,
+      "vs_kraken_at_p95_db": 0.0,
+      "vs_kraken_at_rmse_db": 0.0,
+      "vs_oast_median_db": 0.008388600255770484,
+      "vs_oast_p95_db": 0.06167831663063906,
+      "vs_oast_rmse_db": 0.08837772167960715
+    },
+    {
+      "scene": "munk50",
+      "key": "bellhop3d_native",
+      "label": "bellhop3d[native]",
+      "runtime_s": 184.7829,
+      "tl_median_db": 84.7743137036783,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 1.349620666551175,
+      "vs_kraken_at_p95_db": 8.113568571283977,
+      "vs_kraken_at_rmse_db": 3.9493873675125593,
+      "vs_oast_median_db": 1.357816479655071,
+      "vs_oast_p95_db": 8.16094284385074,
+      "vs_oast_rmse_db": 3.942042295154005
+    },
+    {
+      "scene": "munk50",
+      "key": "bellhop3d_at",
+      "label": "bellhop3d[at]",
+      "runtime_s": 10.9814,
+      "tl_median_db": 84.80484641769416,
+      "scope": "full (3x199)",
+      "vs_kraken_at_median_db": 1.3357661421030258,
+      "vs_kraken_at_p95_db": 8.192386694730175,
+      "vs_kraken_at_rmse_db": 3.9351760791502097,
+      "vs_oast_median_db": 1.341060243492663,
+      "vs_oast_p95_db": 8.234142552643249,
+      "vs_oast_rmse_db": 3.9278917488678435
+    }
+  ]
+}

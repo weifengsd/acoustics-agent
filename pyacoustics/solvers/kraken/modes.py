@@ -10,11 +10,19 @@ def _default_media(n_points: int, medium_rho: float):
     )
 
 
-def _media_density(n_points: int, media_start, media_end, media_rho):
-    density = np.ones(n_points, dtype=np.float64)
-    for start, end, rho in zip(media_start, media_end, media_rho):
-        density[int(start) : int(end) + 1] = float(rho)
-    return density
+def _media_density(n_points: int, media_start, media_end, media_rho, media_h=None, h=1.0):
+    inverse_density = np.zeros(n_points, dtype=np.float64)
+    for index,(start, end, rho) in enumerate(zip(media_start, media_end, media_rho)):
+        start, end = int(start), int(end)
+        weight=1.0/float(rho) if media_h is None else float(media_h[index])/h/float(rho)
+        inverse_density[start:end + 1] += weight
+        inverse_density[start] -= 0.5*weight
+        inverse_density[end] -= 0.5*weight
+    # The outer trapezoid supplies endpoint halves; internal interfaces
+    # instead need the half-weight contributions from both adjacent media.
+    inverse_density[0] *= 2.0
+    inverse_density[-1] *= 2.0
+    return 1.0 / np.where(inverse_density > 0.0, inverse_density, 1.0)
 
 
 def _build_inverse_iteration_matrix(
@@ -30,24 +38,31 @@ def _build_inverse_iteration_matrix(
     media_end,
     media_rho,
     bot_c_s,
+    top_c_p=0.0,
+    top_rho=1.0,
+    top_c_s=0.0,
+    media_h=None,
 ):
-    from .core import bottom_impedance, top_impedance
+    from .core import bottom_impedance, top_impedance_halfspace
 
     n_points = len(B1)
     f_bot, g_bot = bottom_impedance(k2, omega, bot_bc_type, bot_c_p, bot_rho, bot_c_s)
-    f_top, g_top = top_impedance(top_bc_type)
+    f_top, g_top = top_impedance_halfspace(
+        k2, omega, top_bc_type, top_c_p, top_rho, top_c_s
+    )
 
     diag_sum = np.zeros(n_points, dtype=np.float64)
     diag_count = np.zeros(n_points, dtype=np.float64)
     upper = np.zeros(n_points - 1, dtype=np.float64)
     lower = np.zeros(n_points - 1, dtype=np.float64)
-    h2k2 = h**2 * k2
 
-    for start, end, rho in zip(media_start, media_end, media_rho):
+    for index,(start, end, rho) in enumerate(zip(media_start, media_end, media_rho)):
         start = int(start)
         end = int(end)
-        h_rho = h * float(rho)
-        diag_sum[start : end + 1] += (B1[start : end + 1] - h2k2) / h_rho
+        step=h if media_h is None else float(media_h[index])
+        h_rho = step * float(rho)
+        local_diagonal=-2.0+(B1[start:end+1]+2.0)*(step/h)**2
+        diag_sum[start : end + 1] += (local_diagonal-step**2*k2)/h_rho
         diag_count[start : end + 1] += 1.0
 
         if end > start:
@@ -102,6 +117,12 @@ def _build_inverse_iteration_matrix_complex(
     rho_bot_inside=None,
     top_reflection_table=None,
     bot_reflection_table=None,
+    top_c_p=0.0,
+    top_rho=1.0,
+    top_c_s=0.0,
+    top_attenuation_p=0.0,
+    top_attenuation_s=0.0,
+    media_h=None,
 ):
     from .core import bottom_impedance_complex_with_table, top_impedance_complex
 
@@ -129,20 +150,31 @@ def _build_inverse_iteration_matrix_complex(
         bot_reflection_table,
     )
     f_top, g_top = top_impedance_complex(
-        k2, omega, top_bc_type, c_top_inside, rho_top_inside, top_reflection_table
+        k2,
+        omega,
+        top_bc_type,
+        c_top_inside,
+        rho_top_inside,
+        top_reflection_table,
+        top_c_p,
+        top_rho,
+        top_c_s,
+        top_attenuation_p,
+        top_attenuation_s,
     )
 
     diag_sum = np.zeros(n_points, dtype=np.complex128)
     diag_count = np.zeros(n_points, dtype=np.float64)
     upper = np.zeros(n_points - 1, dtype=np.complex128)
     lower = np.zeros(n_points - 1, dtype=np.complex128)
-    h2k2 = h**2 * k2
 
-    for start, end, rho in zip(media_start, media_end, media_rho):
+    for index,(start, end, rho) in enumerate(zip(media_start, media_end, media_rho)):
         start = int(start)
         end = int(end)
-        h_rho = h * float(rho)
-        diag_sum[start : end + 1] += (B1[start : end + 1] - h2k2) / h_rho
+        step=h if media_h is None else float(media_h[index])
+        h_rho = step * float(rho)
+        local_diagonal=-2.0+(B1[start:end+1]+2.0)*(step/h)**2
+        diag_sum[start : end + 1] += (local_diagonal-step**2*k2)/h_rho
         diag_count[start : end + 1] += 1.0
 
         if end > start:
@@ -183,10 +215,9 @@ def _normalize_mode(phi, h, media_density):
         phi = phi / np.sqrt(integral)
 
     idx_max = np.argmax(np.abs(phi))
-    if np.abs(phi[idx_max]) > 0.0:
-        phi = phi * np.exp(-1j * np.angle(phi[idx_max]))
-        if np.real(phi[idx_max]) < 0.0:
-            phi = -phi
+    # Bilinear normalization fixes the complex scale up to sign, not phase.
+    if np.real(phi[idx_max]) < 0.0:
+        phi = -phi
     return phi
 
 
@@ -209,6 +240,11 @@ def _normalize_complex_mode_with_boundary(
     rho_bot_inside,
     top_reflection_table,
     bot_reflection_table,
+    top_c_p,
+    top_rho,
+    top_c_s,
+    top_attenuation_p,
+    top_attenuation_s,
 ):
     from .core import bottom_impedance_complex_with_table, top_impedance_complex
 
@@ -220,10 +256,30 @@ def _normalize_complex_mode_with_boundary(
 
     drho_dx = 0.0 + 0.0j
     f_top1, g_top1 = top_impedance_complex(
-        k2_1, omega, top_bc_type, c_top_inside, rho_top_inside, top_reflection_table
+        k2_1,
+        omega,
+        top_bc_type,
+        c_top_inside,
+        rho_top_inside,
+        top_reflection_table,
+        top_c_p,
+        top_rho,
+        top_c_s,
+        top_attenuation_p,
+        top_attenuation_s,
     )
     f_top2, g_top2 = top_impedance_complex(
-        k2_2, omega, top_bc_type, c_top_inside, rho_top_inside, top_reflection_table
+        k2_2,
+        omega,
+        top_bc_type,
+        c_top_inside,
+        rho_top_inside,
+        top_reflection_table,
+        top_c_p,
+        top_rho,
+        top_c_s,
+        top_attenuation_p,
+        top_attenuation_s,
     )
     if abs(g_top1) > 0.0 and abs(g_top2) > 0.0:
         drho_dx = (f_top2 / g_top2 - f_top1 / g_top1) / (k2_2 - k2_1)
@@ -263,10 +319,8 @@ def _normalize_complex_mode_with_boundary(
         phi = phi / np.sqrt(rn)
 
     idx_max = np.argmax(np.abs(phi))
-    if np.abs(phi[idx_max]) > 0.0:
-        phi = phi * np.exp(-1j * np.angle(phi[idx_max]))
-        if np.real(phi[idx_max]) < 0.0:
-            phi = -phi
+    if np.real(phi[idx_max]) < 0.0:
+        phi = -phi
     return phi
 
 
@@ -291,7 +345,13 @@ def compute_mode_shapes_complex(
     rho_bot_inside: float | None = None,
     top_reflection_table: np.ndarray | None = None,
     bot_reflection_table: np.ndarray | None = None,
+    top_c_p: float = 0.0,
+    top_rho: float = 1.0,
+    top_c_s: float = 0.0,
+    top_attenuation_p: float = 0.0,
+    top_attenuation_s: float = 0.0,
     max_iter: int = 5,
+    media_h=None,
 ) -> np.ndarray:
     """Compute KRAKENC-style complex mode vectors for complex eigenvalues."""
     roots = np.asarray(roots, dtype=np.complex128)
@@ -302,7 +362,7 @@ def compute_mode_shapes_complex(
     if n_modes == 0:
         return modes
 
-    media_density = _media_density(n_points, media_start, media_end, media_rho)
+    media_density = _media_density(n_points, media_start, media_end, media_rho, media_h, h)
 
     for mode_index, k2 in enumerate(roots):
         ab, g_top, g_bot = _build_inverse_iteration_matrix_complex(
@@ -326,6 +386,12 @@ def compute_mode_shapes_complex(
             rho_bot_inside,
             top_reflection_table,
             bot_reflection_table,
+            top_c_p,
+            top_rho,
+            top_c_s,
+            top_attenuation_p,
+            top_attenuation_s,
+            media_h,
         )
 
         phi = np.ones(n_points, dtype=np.complex128)
@@ -370,6 +436,11 @@ def compute_mode_shapes_complex(
             rho_bot_inside if rho_bot_inside is not None else float(media_rho[-1]),
             top_reflection_table,
             bot_reflection_table,
+            top_c_p,
+            top_rho,
+            top_c_s,
+            top_attenuation_p,
+            top_attenuation_s,
         )
 
     return modes
@@ -381,6 +452,8 @@ def compute_modes(
     bot_attenuation_p: float = 0.0, bot_c_s: float = 0.0, bot_attenuation_s: float = 0.0,
     attenuation_arr: np.ndarray = None, medium_rho: float = 1.0,
     media_start: np.ndarray = None, media_end: np.ndarray = None, media_rho: np.ndarray = None,
+    top_c_p: float = 0.0, top_rho: float = 1.0, top_c_s: float = 0.0,
+    media_h=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Computes the normalized mode shapes (eigenvectors) for the given roots (eigenvalues k^2).
@@ -402,14 +475,16 @@ def compute_modes(
         attenuation_arr = np.zeros(N, dtype=np.float64)
     if media_start is None or media_end is None or media_rho is None:
         media_start, media_end, media_rho = _default_media(N, medium_rho)
-    media_density = _media_density(N, media_start, media_end, media_rho)
+    media_density = _media_density(N, media_start, media_end, media_rho, media_h, h)
         
     for m in range(M):
         k2 = roots[m]
 
-        from .core import bottom_impedance, top_impedance
+        from .core import bottom_impedance, top_impedance_halfspace
         f_bot, g_bot = bottom_impedance(k2, omega, bot_bc_type, bot_c_p, bot_rho, bot_c_s)
-        f_top, g_top = top_impedance(top_bc_type)
+        f_top, g_top = top_impedance_halfspace(
+            k2, omega, top_bc_type, top_c_p, top_rho, top_c_s
+        )
 
         ab, g_top, g_bot = _build_inverse_iteration_matrix(
             k2,
@@ -424,6 +499,10 @@ def compute_modes(
             media_end,
             media_rho,
             bot_c_s,
+            top_c_p,
+            top_rho,
+            top_c_s,
+            media_h,
         )
             
         # Inverse Iteration
@@ -460,8 +539,12 @@ def compute_modes(
         
         drho_dx = 0.0
         if g_top != 0.0:
-            f_top1, g_top1 = top_impedance(top_bc_type)
-            f_top2, g_top2 = top_impedance(top_bc_type)
+            f_top1, g_top1 = top_impedance_halfspace(
+                k2_1, omega, top_bc_type, top_c_p, top_rho, top_c_s
+            )
+            f_top2, g_top2 = top_impedance_halfspace(
+                k2_2, omega, top_bc_type, top_c_p, top_rho, top_c_s
+            )
             if g_top1 != 0.0 and g_top2 != 0.0:
                 drho_dx = (f_top2/g_top2 - f_top1/g_top1) / (k2_2 - k2_1)
                 
@@ -519,6 +602,13 @@ def compute_modes(
             if g_real != 0.0 and g_complex != 0.0:
                 delta_admittance = f_complex / g_complex - f_real / g_real
                 perturb_k2 -= delta_admittance * phi[-1] ** 2
+
+        # KRAKEN's lossless acoustic top halfspace remains on the real-root
+        # path and adds radiation loss during Normalize().  Keep that
+        # contract instead of promoting this case to KRAKENC complex roots.
+        if top_bc_type == 2 and top_c_p > 0.0 and top_rho > 0.0:
+            gamma_top = np.sqrt(complex(k2 - (omega / top_c_p) ** 2))
+            perturb_k2 -= 1j * gamma_top.imag * phi[0] ** 2 / top_rho
 
         # Write to complex roots array
         complex_root = k2 + perturb_k2

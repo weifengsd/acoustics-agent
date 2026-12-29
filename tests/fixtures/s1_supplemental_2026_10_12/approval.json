@@ -1,0 +1,11 @@
+{
+  "date": "2026-10-12",
+  "authority": "Explicit human reply in this thread",
+  "answer": "批准添加限定场景补充参考，保留原失败",
+  "scope": "Original grain case and two original full3D100x100 scenes only",
+  "raw_at_tests_preserved": true,
+  "raw_failures_preserved": true,
+  "original_thresholds_preserved": true,
+  "public_distribution_approved": false,
+  "full_goal_complete": false
+}

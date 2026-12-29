@@ -77,3 +77,5 @@ output/
 *.mat
 *.log
 *.tmp
+
+!docs/benchmarks/**/*.png

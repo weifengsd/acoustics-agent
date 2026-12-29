@@ -16,12 +16,12 @@ def check_boundary(
     """
     if z_new <= z_surface:
         return 1, bty_idx
-
+        
     # Update bty_idx to match r_new
     n_bty = len(bty_r)
     while bty_idx < n_bty - 2 and r_new >= bty_r[bty_idx + 1]:
         bty_idx += 1
-
+        
     if r_new <= bty_r[-1]:
         dr = bty_r[bty_idx+1] - bty_r[bty_idx]
         if dr > 1e-12:
@@ -31,10 +31,10 @@ def check_boundary(
             z_bottom_local = bty_z[bty_idx]
     else:
         z_bottom_local = bty_z[-1]
-
+        
     if z_new >= z_bottom_local:
         return -1, bty_idx
-
+        
     return 0, bty_idx
 
 
@@ -68,14 +68,20 @@ def check_boundary_profiles(
     Checks if a ray step crossed range-dependent surface or bottom profiles.
     Returns hit_type, updated ati_idx, updated bty_idx.
     """
+    ati_old = _advance_profile_index(ati_r, ati_idx, r_old)
+    z_surface_old = _profile_value_at(ati_r, ati_z, ati_old, r_old)
     ati_idx = _advance_profile_index(ati_r, ati_idx, r_new)
     z_surface_local = _profile_value_at(ati_r, ati_z, ati_idx, r_new)
-    if z_new <= z_surface_local:
+    tangent_surface = abs(z_old-z_surface_old)<=1e-12 and abs(z_new-z_surface_local)<=1e-12
+    if z_new <= z_surface_local and not tangent_surface:
         return 1, ati_idx, bty_idx
 
+    bty_old = _advance_profile_index(bty_r, bty_idx, r_old)
+    z_bottom_old = _profile_value_at(bty_r, bty_z, bty_old, r_old)
     bty_idx = _advance_profile_index(bty_r, bty_idx, r_new)
     z_bottom_local = _profile_value_at(bty_r, bty_z, bty_idx, r_new)
-    if z_new >= z_bottom_local:
+    tangent_bottom = abs(z_old-z_bottom_old)<=1e-12 and abs(z_new-z_bottom_local)<=1e-12
+    if z_new >= z_bottom_local and not tangent_bottom:
         return -1, ati_idx, bty_idx
 
     return 0, ati_idx, bty_idx
@@ -117,6 +123,17 @@ def crossed_profile_range_interface_2d(r_old: float, r_new: float, r_grid: np.nd
             if frac > 1.0e-10 and frac < 1.0 - 1.0e-10:
                 return 1, frac
     return 0, 0.0
+
+
+@njit(fastmath=True)
+def apply_ssp_vector_gradient_change_2d(p,q,xi,zeta,c,delta_r,delta_z,depth_crossing):
+    """AT Step2D's vector jump; depth wins when both cell indices change."""
+    denominator=zeta if depth_crossing else xi
+    if abs(denominator)<=1e-12 or abs(c)<=1e-30:return p
+    ratio=xi/zeta if depth_crossing else -zeta/xi
+    normal=-delta_r*zeta+delta_z*xi
+    tangent=delta_r*xi+delta_z*zeta
+    return p-q*ratio*(2.*normal-ratio*tangent)/c
 
 
 @njit(fastmath=True)
@@ -181,7 +198,7 @@ def compute_boundary_intersection(
     else:
         dr_ray = r_new - r_old
         dz_ray = z_new - z_old
-
+        
         if bty_idx >= len(bty_r) - 1:
             z_bnd = bty_z[-1]
             if abs(dz_ray) < 1e-30:
@@ -189,14 +206,14 @@ def compute_boundary_intersection(
             fraction = (z_bnd - z_old) / dz_ray
             r_hit = r_old + fraction * dr_ray
             return r_hit, z_bnd, fraction
-
+            
         dr_bty = bty_r[bty_idx+1] - bty_r[bty_idx]
         dz_bty = bty_z[bty_idx+1] - bty_z[bty_idx]
-
+        
         den = dr_ray * dz_bty - dz_ray * dr_bty
         if abs(den) < 1e-30:
             return r_old, bty_z[bty_idx], 0.0
-
+            
         t1 = ((r_old - bty_r[bty_idx]) * dz_bty - (z_old - bty_z[bty_idx]) * dr_bty) / den
         r_hit = r_old + t1 * dr_ray
         z_hit = z_old + t1 * dz_ray
@@ -440,35 +457,42 @@ def reflect_ray_amp(
         amp = np.interp(grazing_deg, bottom_refl_angles, bottom_refl_amp)
         phase = np.interp(grazing_deg, bottom_refl_angles, bottom_refl_phase)
         return new_xi, new_zeta, amp * np.exp(1j * np.radians(phase))
-
+    
     if hit_type == 1:
         return new_xi, new_zeta, -1.0 + 0.0j
-
+        
     if hit_type == -1:
         if c2 < 0.0:
             return new_xi, new_zeta, 1.0 + 0.0j
         if c2 <= 0.0:
             return new_xi, new_zeta, -1.0 + 0.0j
-
+            
         v_mag = np.sqrt(xi**2 + zeta**2)
         kz1_over_w = np.sin(grazing_angle) * v_mag
-
+        
         c2_complex = c2 + 1j * c2 * alpha_dB_lambda / (8.6858896 * 2.0 * np.pi)
-
+        
         radicand = (1.0 / c2_complex)**2 - (v_mag * np.cos(grazing_angle))**2
         kz2_over_w = np.sqrt(radicand)
-
+            
         num = rho2 * kz1_over_w - rho1 * kz2_over_w
         den = rho2 * kz1_over_w + rho1 * kz2_over_w
-
+        
         if abs(den) < 1e-30:
             R = 1.0 + 0.0j
         else:
             R = num / den
-
+            
         return new_xi, new_zeta, R
-
+        
     return new_xi, new_zeta, 1.0 + 0.0j
+
+
+@njit(fastmath=True)
+def grain_reflection_material_2d(speed_ratio, loss_parameter, water_speed):
+    """AT 2026 fluid grain material in the existing dB/wavelength convention."""
+    return (speed_ratio*water_speed,0.0,
+            loss_parameter*water_speed/1500.0*8.6858896*2.0*np.pi,0.0)
 
 
 @njit(fastmath=True)
@@ -480,7 +504,9 @@ def reflect_ray_amp_vectors(
     rho1: float, c1: float,
     rho2: float, c2: float, c_s2: float, alpha_dB_lambda: float, alpha_s_dB_lambda: float,
     surface_refl_angles: np.ndarray, surface_refl_amp: np.ndarray, surface_refl_phase: np.ndarray,
-    bottom_refl_angles: np.ndarray, bottom_refl_amp: np.ndarray, bottom_refl_phase: np.ndarray
+    bottom_refl_angles: np.ndarray, bottom_refl_amp: np.ndarray, bottom_refl_phase: np.ndarray,
+    grain_speed_ratio: float = 0.0, grain_loss_parameter: float = 0.0,
+    surface_grain_speed_ratio: float = 0.0, surface_grain_loss_parameter: float = 0.0,
 ) -> tuple[float, float, complex]:
     """Reflect using AT's tangent/normal vectors, including unnormalized C nodes."""
     tg = xi * t_r + zeta * t_z
@@ -501,6 +527,11 @@ def reflect_ray_amp_vectors(
         amp = np.interp(grazing_deg, bottom_refl_angles, bottom_refl_amp)
         phase = np.interp(grazing_deg, bottom_refl_angles, bottom_refl_phase)
         return new_xi, new_zeta, amp * np.exp(1j * np.radians(phase))
+
+    if hit_type == -1 and grain_speed_ratio > 0.0:
+        c2,c_s2,alpha_dB_lambda,alpha_s_dB_lambda = grain_reflection_material_2d(grain_speed_ratio,grain_loss_parameter,c1)
+    elif hit_type == 1 and surface_grain_speed_ratio > 0.0:
+        c2,c_s2,alpha_dB_lambda,alpha_s_dB_lambda = grain_reflection_material_2d(surface_grain_speed_ratio,surface_grain_loss_parameter,c1)
 
     if hit_type == -1:
         if c2 < 0.0:
@@ -568,6 +599,7 @@ def apply_reflection_curvature_correction_2d(
     n_bdry_r: float,
     n_bdry_z: float,
     kappa: float,
+    curvature_multiplier: float = 1.0,
 ) -> float:
     """
     Apply AT Bellhop Reflect2D CurvatureCorrection2 for the scalar q(1)/p(1)
@@ -601,7 +633,7 @@ def apply_reflection_curvature_correction_2d(
     rm = tg / th
     rn = 2.0 * kappa / (c * c) / th
     rn += rm * (2.0 * cnjump - rm * csjump) / (c * c)
-    return p + q * rn
+    return p + q * curvature_multiplier * rn
 
 
 @njit(fastmath=True)
@@ -622,7 +654,7 @@ def apply_seongil_beam_displacement_2d(
     alpha_dB_lambda: float,
 ) -> tuple[float, float, float, float]:
     """
-    Apply AT Bellhop's optional Beam%Type(4:4) == 'S' bottom beam shift.
+    Apply AT Bellhop's optional Beam%Type(4:4) == 'S' half-space beam shift.
 
     This is Seongil's version in ReflectMod.f90: it displaces the reflected
     ray along the boundary tangent, adds a small phase travel-time correction,

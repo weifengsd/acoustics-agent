@@ -378,37 +378,39 @@ def run_bellhop3d_arrival_benchmark_matrix(
     rows: list[dict[str, int | float | str | bool | None]] = []
     for case in cases:
         case_at_bin_path = at_bin_path if at_bin_path is not None else case.at_bin_path
-        metrics = run_bellhop3d_arrival_parity(
-            case.config,
-            at_bin_path=case_at_bin_path,
-            run_type=case.run_type,
-            delay_tolerance_s=case.delay_tolerance_s,
-            angle_tolerance_deg=case.angle_tolerance_deg,
-            tolerance_m=case.tolerance_m,
-            max_arrivals=case.max_arrivals,
-        )
-        rows.append(
-            bellhop3d_arrival_benchmark_row(
-                case.name,
-                metrics,
+        try:
+            metrics = run_bellhop3d_arrival_parity(
+                case.config,
+                at_bin_path=case_at_bin_path,
                 run_type=case.run_type,
                 delay_tolerance_s=case.delay_tolerance_s,
                 angle_tolerance_deg=case.angle_tolerance_deg,
                 tolerance_m=case.tolerance_m,
+                max_arrivals=case.max_arrivals,
             )
+        except FloatingPointError as error:
+            rows.append({"case": case.name, "kind": "bellhop3d_arrival", "passed": False,
+                         "skipped": False, "failure_count": 1, "failures": str(error),
+                         "execution_error": str(error)})
+            continue
+        row = bellhop3d_arrival_benchmark_row(
+            case.name,
+            metrics,
+            run_type=case.run_type,
+            delay_tolerance_s=case.delay_tolerance_s,
+            angle_tolerance_deg=case.angle_tolerance_deg,
+            tolerance_m=case.tolerance_m,
         )
+        row["benchmark_threshold_source"] = "case" if case.thresholds is not None else (
+            "suite" if thresholds is not None else "none"
+        )
+        rows.append(row)
 
-    if thresholds is None and all(case.thresholds is None for case in cases):
-        matrix_rows = tuple(rows)
-    elif all(case.thresholds is None for case in cases):
-        matrix_rows = evaluate_benchmark_rows(rows, thresholds)
-    else:
-        matrix_rows = tuple(
-            evaluate_benchmark_rows([row], case.thresholds or thresholds)[0]
-            if (case.thresholds or thresholds) is not None
-            else row
-            for row, case in zip(rows, cases)
-        )
+    matrix_rows = tuple(
+        row if row.get("execution_error") or (case.thresholds or thresholds) is None
+        else evaluate_benchmark_rows([row], case.thresholds or thresholds)[0]
+        for row, case in zip(rows, cases)
+    )
     return Bellhop3DArrivalBenchmarkMatrix(rows=matrix_rows)
 
 

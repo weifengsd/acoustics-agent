@@ -31,6 +31,15 @@ def _ray(depth_offset=0.0, *, top=0, bottom=0):
     )
 
 
+def test_gaussian_eigenray_hit_uses_at_2026_receiver_width():
+    from pyacoustics.solvers.bellhop.ray_parity import _raw_eigenray_hit_segment_indices
+    args = dict(receiver_range=500., ray_r=np.array([0.,1000.]), ray_z=np.full(2,100.),
+                ray_c=np.full(2,1500.), ray_tau=np.array([0.,2./3.]), ray_q=np.array([0.,1500000.]),
+                ray_npts=2,frequency=100.,d_alpha=.00001,c_src=1500.,beam_shape="gaussian")
+    assert _raw_eigenray_hit_segment_indices(receiver_depth=102.,**args) == [1]
+    assert _raw_eigenray_hit_segment_indices(receiver_depth=105.,**args) == []
+
+
 def test_ray_parity_reports_depth_percentile_and_unmatched_counts():
     at_records = [_ray(0.0, top=0, bottom=0), _ray(0.0, top=1, bottom=0), _ray(0.0)]
     native_records = [_ray(1.0, top=0, bottom=0), _ray(3.0, top=1, bottom=1)]
@@ -84,10 +93,10 @@ def test_compute_native_ray_records_can_extend_trace_box_for_at_parity():
     )
 
     default_record = compute_native_ray_records(config)[0]
-    extended_record = compute_native_ray_records(config, trace_range_m=1100.0)[0]
+    extended_record = compute_native_ray_records(config, trace_range_m=1200.0)[0]
 
-    assert default_record.ranges_m[-1] < 1100.0
-    assert extended_record.ranges_m[-1] >= 1100.0
+    assert 1100.0 <= default_record.ranges_m[-1] < 1200.0
+    assert extended_record.ranges_m[-1] >= 1200.0
     assert config.geometry.receivers.ranges == [1000.0]
 
 

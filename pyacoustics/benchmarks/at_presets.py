@@ -909,6 +909,43 @@ def _layered_lossy_elastic_field_s_scaled_kraken_config() -> SimulationConfig:
     return config
 
 
+def _kraken_case_thresholds(
+    *,
+    max_tl_mae_db: float,
+    max_tl_abs_db: float,
+    max_tl_bias_db: float,
+) -> BenchmarkThresholds:
+    """Return calibrated Kraken parity limits plus required AT/Field status checks."""
+
+    return BenchmarkThresholds(
+        max_values={"tl_mae_db": max_tl_mae_db, "tl_max_abs_db": max_tl_abs_db},
+        min_values={"sample_count": 1.0},
+        max_abs_values={"tl_bias_db": max_tl_bias_db, "mode_count_delta": 0.0},
+        equals={
+            "at_error_count": 0,
+            "at_fatal_error_count": 0,
+            "field_error_count": 0,
+            "field_fatal_error_count": 0,
+            "field_completed_without_errors": True,
+        },
+    )
+
+
+def _bellhop_tl_case_thresholds(
+    *,
+    max_tl_mae_db: float,
+    max_tl_p90_abs_db: float,
+    max_tl_bias_db: float,
+) -> BenchmarkThresholds:
+    """Return a calibrated TL contract for a multi-sample Bellhop case."""
+
+    return BenchmarkThresholds(
+        max_values={"tl_mae_db": max_tl_mae_db, "tl_p90_abs_db": max_tl_p90_abs_db},
+        min_values={"sample_count": 2.0},
+        max_abs_values={"tl_bias_db": max_tl_bias_db},
+    )
+
+
 def canonical_bellhop_benchmark_cases() -> tuple[BellhopBenchmarkCase, ...]:
     """Return a small canonical 2D Bellhop AT parity matrix."""
 
@@ -1224,6 +1261,9 @@ def canonical_bellhop_benchmark_cases() -> tuple[BellhopBenchmarkCase, ...]:
             r_grid=np.array([500.0, 1000.0]),
             z_grid=np.array([65.0]),
             run_type="C",
+            thresholds=_bellhop_tl_case_thresholds(
+                max_tl_mae_db=0.55, max_tl_p90_abs_db=1.0, max_tl_bias_db=0.55
+            ),
         ),
         BellhopBenchmarkCase(
             "sloping-bathymetry-ray-centered-hat-semicoherent-tl",
@@ -1232,6 +1272,9 @@ def canonical_bellhop_benchmark_cases() -> tuple[BellhopBenchmarkCase, ...]:
             r_grid=np.array([500.0, 1000.0]),
             z_grid=np.array([65.0]),
             run_type="S",
+            thresholds=_bellhop_tl_case_thresholds(
+                max_tl_mae_db=0.55, max_tl_p90_abs_db=1.0, max_tl_bias_db=0.55
+            ),
         ),
         BellhopBenchmarkCase(
             "bottom-reflection-table-ray-centered-hat-semicoherent-tl",
@@ -1240,6 +1283,9 @@ def canonical_bellhop_benchmark_cases() -> tuple[BellhopBenchmarkCase, ...]:
             r_grid=np.array([500.0, 1000.0]),
             z_grid=np.array([65.0]),
             run_type="S",
+            thresholds=_bellhop_tl_case_thresholds(
+                max_tl_mae_db=0.95, max_tl_p90_abs_db=1.8, max_tl_bias_db=0.95
+            ),
         ),
         BellhopBenchmarkCase(
             "range-dependent-ssp-ray-centered-hat-tl",
@@ -1296,6 +1342,9 @@ def canonical_bellhop_benchmark_cases() -> tuple[BellhopBenchmarkCase, ...]:
             r_grid=np.array([500.0, 1000.0]),
             z_grid=np.array([65.0]),
             run_type="C",
+            thresholds=_bellhop_tl_case_thresholds(
+                max_tl_mae_db=0.4, max_tl_p90_abs_db=0.7, max_tl_bias_db=0.4
+            ),
         ),
         BellhopBenchmarkCase(
             "range-dependent-ssp-sloping-bathymetry-ray-centered-hat-semicoherent-tl",
@@ -1304,6 +1353,9 @@ def canonical_bellhop_benchmark_cases() -> tuple[BellhopBenchmarkCase, ...]:
             r_grid=np.array([500.0, 1000.0]),
             z_grid=np.array([65.0]),
             run_type="S",
+            thresholds=_bellhop_tl_case_thresholds(
+                max_tl_mae_db=0.4, max_tl_p90_abs_db=0.7, max_tl_bias_db=0.4
+            ),
         ),
         BellhopBenchmarkCase(
             "iso-direct-incoherent-tl",
@@ -2423,132 +2475,154 @@ def canonical_kraken_benchmark_cases() -> tuple[KrakenBenchmarkCase, ...]:
             calib,
             r_grid=np.array([2500.0]),
             z_grid=np.array([50.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.05, max_tl_abs_db=0.05, max_tl_bias_db=0.05),
         ),
         KrakenBenchmarkCase(
             "kraken-rigid-pekeris-grid",
             rigid,
             r_grid=np.array([1000.0, 2500.0]),
             z_grid=np.array([25.0, 50.0, 75.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.001, max_tl_abs_db=0.001, max_tl_bias_db=0.001),
         ),
         KrakenBenchmarkCase(
             "kraken-rigid-surface-grid",
             rigid_surface,
             r_grid=np.array([1000.0, 2500.0]),
             z_grid=np.array([25.0, 50.0, 75.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.001, max_tl_abs_db=0.001, max_tl_bias_db=0.001),
         ),
         KrakenBenchmarkCase(
             "kraken-rigid-field-rc-grid",
             field_rc,
             r_grid=np.array([1000.0, 2500.0]),
             z_grid=np.array([25.0, 50.0, 75.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.001, max_tl_abs_db=0.001, max_tl_bias_db=0.001),
         ),
         KrakenBenchmarkCase(
             "kraken-rigid-field-x-line-grid",
             field_x_line,
             r_grid=np.array([1000.0, 2500.0]),
             z_grid=np.array([25.0, 50.0, 75.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.001, max_tl_abs_db=0.001, max_tl_bias_db=0.001),
         ),
         KrakenBenchmarkCase(
             "kraken-rigid-field-s-scaled-grid",
             field_s_scaled,
             r_grid=np.array([1000.0, 2500.0]),
             z_grid=np.array([25.0, 50.0, 75.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.001, max_tl_abs_db=0.001, max_tl_bias_db=0.001),
         ),
         KrakenBenchmarkCase(
             "kraken-rigid-field-multi-source-depth-grid",
             field_multi_source_depth,
             r_grid=np.array([1000.0, 2500.0]),
             z_grid=np.array([25.0, 50.0, 75.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.005, max_tl_abs_db=0.005, max_tl_bias_db=0.001),
         ),
         KrakenBenchmarkCase(
             "kraken-rigid-field-offsets-maxmodes-grid",
             field_offsets,
             r_grid=np.array([1000.0, 2500.0]),
             z_grid=np.array([25.0, 50.0, 75.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.001, max_tl_abs_db=0.001, max_tl_bias_db=0.001),
         ),
         KrakenBenchmarkCase(
             "kraken-rigid-field-truncated-maxmodes-grid",
             field_truncated_max_modes,
             r_grid=np.array([1000.0, 2500.0]),
             z_grid=np.array([25.0, 50.0, 75.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.001, max_tl_abs_db=0.001, max_tl_bias_db=0.001),
         ),
         KrakenBenchmarkCase(
             "kraken-rigid-wide-receiver-grid",
             wide_grid,
             r_grid=np.array([600.0, 1400.0, 2600.0, 4200.0]),
             z_grid=np.array([20.0, 55.0, 95.0, 130.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.005, max_tl_abs_db=0.02, max_tl_bias_db=0.002),
         ),
         KrakenBenchmarkCase(
             "kraken-rigid-deep-gradient-grid",
             deep_gradient,
             r_grid=np.array([800.0, 1800.0, 3600.0, 6000.0, 8500.0]),
             z_grid=np.array([40.0, 110.0, 190.0, 250.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.001, max_tl_abs_db=0.003, max_tl_bias_db=0.001),
         ),
         KrakenBenchmarkCase(
             "kraken-bottom-reflection-table-grid",
             reflection,
             r_grid=np.array([750.0, 1500.0]),
             z_grid=np.array([40.0, 80.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.01, max_tl_abs_db=0.02, max_tl_bias_db=0.01),
         ),
         KrakenBenchmarkCase(
             "kraken-surface-reflection-table-grid",
             surface_reflection,
             r_grid=np.array([750.0, 1500.0]),
             z_grid=np.array([40.0, 80.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.005, max_tl_abs_db=0.005, max_tl_bias_db=0.001),
         ),
         KrakenBenchmarkCase(
             "kraken-surface-bottom-reflection-table-grid",
             surface_bottom_reflection,
             r_grid=np.array([750.0, 1500.0]),
             z_grid=np.array([40.0, 80.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.02, max_tl_abs_db=0.03, max_tl_bias_db=0.02),
         ),
         KrakenBenchmarkCase(
             "kraken-water-attenuation-grid",
             water_attenuation,
             r_grid=np.array([1000.0, 2500.0]),
             z_grid=np.array([30.0, 60.0, 90.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.01, max_tl_abs_db=0.03, max_tl_bias_db=0.01),
         ),
         KrakenBenchmarkCase(
             "kraken-two-layer-acoustic-grid",
             two_layer,
             r_grid=np.array([1000.0, 2200.0]),
             z_grid=np.array([40.0, 90.0, 140.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.005, max_tl_abs_db=0.01, max_tl_bias_db=0.005),
         ),
         KrakenBenchmarkCase(
             "kraken-nearfield-acoustic-halfspace-grid",
             nearfield_acoustic,
             r_grid=np.array([100.0, 300.0, 600.0]),
             z_grid=np.array([120.0, 190.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.005, max_tl_abs_db=0.01, max_tl_bias_db=0.002),
         ),
         KrakenBenchmarkCase(
             "kraken-extreme-nearfield-acoustic-halfspace-grid",
             nearfield_acoustic,
             r_grid=np.array([50.0, 100.0, 300.0]),
             z_grid=np.array([120.0, 190.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.003, max_tl_abs_db=0.005, max_tl_bias_db=0.001),
         ),
         KrakenBenchmarkCase(
             "kraken-lossy-elastic-bottom-grid",
             lossy,
             r_grid=np.array([1000.0, 3000.0]),
             z_grid=np.array([50.0, 100.0, 150.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.04, max_tl_abs_db=0.08, max_tl_bias_db=0.01),
         ),
         KrakenBenchmarkCase(
             "kraken-lossy-elastic-field-x-line-grid",
             lossy_field_x,
             r_grid=np.array([1000.0, 3000.0]),
             z_grid=np.array([50.0, 100.0, 150.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.04, max_tl_abs_db=0.08, max_tl_bias_db=0.01),
         ),
         KrakenBenchmarkCase(
             "kraken-layered-lossy-elastic-grid",
             layered_lossy,
             r_grid=np.array([800.0, 1800.0, 4200.0]),
             z_grid=np.array([60.0, 135.0, 210.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.04, max_tl_abs_db=0.08, max_tl_bias_db=0.01),
         ),
         KrakenBenchmarkCase(
             "kraken-layered-lossy-elastic-field-s-scaled-grid",
             layered_lossy_field_s,
             r_grid=np.array([800.0, 1800.0, 4200.0]),
             z_grid=np.array([60.0, 135.0, 210.0]),
+            thresholds=_kraken_case_thresholds(max_tl_mae_db=0.04, max_tl_abs_db=0.08, max_tl_bias_db=0.01),
         ),
     )
 
@@ -2574,19 +2648,48 @@ def bellhop_smoke_thresholds() -> BenchmarkThresholds:
     )
 
 
+def bellhop_thresholds_by_kind() -> dict[str, BenchmarkThresholds]:
+    """Return strict metric contracts for the homogeneous Bellhop row kinds."""
+
+    return {
+        "tl": BenchmarkThresholds(
+            max_values={"tl_mae_db": 1.0, "tl_p90_abs_db": 3.0},
+            min_values={"sample_count": 1.0},
+            max_abs_values={"tl_bias_db": 3.0},
+        ),
+        "arrival": BenchmarkThresholds(
+            max_values={
+                "delay_mae_s": 0.02,
+                "amplitude_median_relative_error": 0.01,
+                "phase_mae_rad": 0.01,
+                "launch_angle_mae_deg": 0.01,
+                "receiver_angle_mae_deg": 0.01,
+            },
+            min_values={"matched_count": 1.0, "match_fraction": 0.5},
+        ),
+        "ray": BenchmarkThresholds(
+            max_values={
+                "depth_mae_m": 2.0,
+                "depth_p90_abs_m": 0.02,
+                "launch_angle_mae_deg": 0.01,
+            },
+            min_values={"matched_count": 1.0, "match_fraction": 0.5},
+        ),
+    }
+
+
 def bellhop3d_smoke_thresholds() -> BenchmarkThresholds:
-    """Loose smoke thresholds for the canonical Bellhop3D matrix."""
+    """Required metrics and conservative limits for default Bellhop3D TL rows."""
 
     return BenchmarkThresholds(
         max_values={"tl_mae_db": 1.0, "tl_p90_abs_db": 3.0, "tl_max_abs_db": 5.0},
         min_values={"sample_count": 1.0},
         max_abs_values={"tl_bias_db": 3.0},
-        ignore_missing=True,
     )
 
 
 def kraken_smoke_thresholds() -> BenchmarkThresholds:
-    """Loose smoke thresholds for the canonical Kraken matrix."""
+    """Required metrics and conservative limits for canonical Kraken rows."""
 
     return BenchmarkThresholds(
         max_values={"tl_mae_db": 1.0, "tl_max_abs_db": 1.0},
@@ -2599,13 +2702,13 @@ def kraken_smoke_thresholds() -> BenchmarkThresholds:
             "field_fatal_error_count": 0,
             "field_completed_without_errors": True,
         },
-        ignore_missing=True,
     )
 
 
 __all__ = [
     "bellhop3d_smoke_thresholds",
     "bellhop_smoke_thresholds",
+    "bellhop_thresholds_by_kind",
     "canonical_bellhop3d_arrival_benchmark_cases",
     "canonical_bellhop3d_benchmark_cases",
     "canonical_bellhop3d_ray_benchmark_cases",

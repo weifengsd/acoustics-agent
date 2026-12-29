@@ -45,6 +45,58 @@ def test_linear_ssp_density():
     interp = SSPInterpolator(model)
 
     assert np.isclose(interp.evaluate_density(50.0), 1.25)
+
+
+def test_analytic_ssp_matches_bellhop_builtin_munk_profile():
+    interp = SSPInterpolator(
+        SSPModel(type="analytic", data=[SSPLayer(depth=0.0, c=0.0), SSPLayer(depth=5000.0, c=0.0)])
+    )
+
+    c, dc_dz, d2c_dz2 = interp.evaluate(1300.0)
+
+    assert c == pytest.approx(1500.0)
+    assert dc_dz == pytest.approx(0.0)
+    assert d2c_dz2 == pytest.approx(1500.0 * 0.00737 * (2.0 / 1300.0) ** 2)
+
+
+def test_config_loader_preserves_bellhop3d_bottom_province_grid():
+    config = ConfigLoader.from_dict(
+        {
+            "project": "province grid config",
+            "frequency": 100.0,
+            "environment": {
+                "ssp": {"type": "c-linear", "data": [{"depth": 0.0, "c": 1500.0}, {"depth": 100.0, "c": 1500.0}]},
+                "surface": {"type": "vacuum", "depth": 0.0},
+                "bottom": {
+                    "type": "acousto-elastic",
+                    "depth": 100.0,
+                    "bathymetry_3d": {
+                        "x": [0.0, 100.0],
+                        "y": [-50.0, 50.0],
+                        "z": [[100.0, 100.0], [100.0, 100.0]],
+                        "province_indices": [[1, 2], [1, 2]],
+                        "province_properties": [
+                            [1600.0, 0.0, 1.2, 0.0, 0.0],
+                            [1800.0, 600.0, 1.8, 0.2, 0.1],
+                        ],
+                    },
+                },
+            },
+            "geometry": {
+                "source": {"depths": [50.0]},
+                "receivers": {"ranges": [100.0], "depths": [50.0]},
+            },
+            "solver": {
+                "type": "bellhop3d",
+                "elevation_angles": [-10.0, 10.0],
+                "azimuth_angles": [0.0, 0.0],
+            },
+        }
+    )
+
+    grid = config.environment.bottom.bathymetry_3d
+    assert grid.province_indices == [[1, 2], [1, 2]]
+    assert grid.province_properties[1] == [1800.0, 600.0, 1.8, 0.2, 0.1]
     
 def test_spline_ssp():
     # 3 points for a simple curve
@@ -62,6 +114,56 @@ def test_spline_ssp():
     
     c50, _, _ = interp.evaluate(50.0)
     assert pytest.approx(c50) == 1490.0
+
+
+def test_pchip_ssp_preserves_nodes_and_monotonic_segments():
+    model = SSPModel(
+        type="pchip",
+        data=[
+            SSPLayer(depth=0.0, c=1500.0),
+            SSPLayer(depth=50.0, c=1490.0),
+            SSPLayer(depth=100.0, c=1510.0),
+        ],
+    )
+    interp = SSPInterpolator(model)
+
+    assert interp.evaluate(0.0)[0] == pytest.approx(1500.0)
+    assert interp.evaluate(50.0)[0] == pytest.approx(1490.0)
+    assert interp.evaluate(100.0)[0] == pytest.approx(1510.0)
+    assert 1490.0 <= interp.evaluate(75.0)[0] <= 1510.0
+
+
+def test_at_not_a_knot_spline_preserves_cubic_and_endpoint_curvature():
+    def c(z):
+        return 1500.+.003*z+.0002*z*z+.000001*z**3
+    model = SSPModel(type="spline", data=[SSPLayer(z,c(z)) for z in (0.,50.,130.,200.)])
+    interp = SSPInterpolator(model)
+    for z in (-2.,0.,37.,200.,202.):
+        actual = interp.evaluate(z)
+        expected = (c(z),.003+.0004*z+.000003*z*z,.0004+.000006*z)
+        np.testing.assert_allclose(actual,expected,atol=1e-10)
+
+
+@pytest.mark.parametrize("kind", ["spline","pchip"])
+def test_shared_cubic_interpolation_matches_at_2d_ray_geometry(kind):
+    import os
+    from pathlib import Path
+    from copy import deepcopy
+    from pyacoustics.benchmarks.at_presets import canonical_bellhop_benchmark_cases
+    from pyacoustics.solvers.bellhop.ray_parity import run_at_ray_records, compute_native_ray_records, compare_ray_records
+    root = os.environ.get("AT_INTEGRATION_ROOT")
+    if not root:
+        pytest.skip("AT_INTEGRATION_ROOT is required for shared interpolation oracle tests")
+    config = deepcopy(next(c.config for c in canonical_bellhop_benchmark_cases()
+                           if c.name=="iso-direct-geometric-gaussian-tl"))
+    config.environment.ssp.type = kind
+    config.environment.ssp.data = [SSPLayer(0.,1510.),SSPLayer(50.,1505.),SSPLayer(125.,1500.),SSPLayer(200.,1520.)]
+    config.solver.angles = (-6.,6.)
+    config.solver.num_beams,config.solver.step_size = 5,1.
+    reference = run_at_ray_records(config,at_bin_path=Path(root)/"bin")
+    metrics = compare_ray_records(reference,compute_native_ray_records(config))
+    assert metrics.match_fraction == metrics.bounce_match_fraction == 1.
+    assert metrics.depth_max_abs < 1e-3
 
 
 def test_quad_2d_ssp_evaluates_range_depth_bilinear_cell():

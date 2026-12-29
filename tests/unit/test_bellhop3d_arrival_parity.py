@@ -3,6 +3,20 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+
+def test_dynamic_execution_error_cannot_pass_lenient_thresholds(monkeypatch):
+    from pyacoustics.solvers.bellhop3d import arrival_parity
+    from pyacoustics.solvers.benchmark_thresholds import BenchmarkThresholds
+    from dataclasses import replace
+    case = replace(canonical_bellhop3d_arrival_benchmark_cases()[0], thresholds=None)
+    def fail(*args, **kwargs):
+        raise FloatingPointError("dynamic matrix diverged")
+    monkeypatch.setattr(arrival_parity, "run_bellhop3d_arrival_parity", fail)
+    result = arrival_parity.run_bellhop3d_arrival_benchmark_matrix(
+        (case,), thresholds=BenchmarkThresholds(ignore_missing=True))
+    assert result.rows[0]["passed"] is False
+    assert result.rows[0]["execution_error"] == "dynamic matrix diverged"
+
 from pyacoustics.benchmarks.at_presets import canonical_bellhop3d_arrival_benchmark_cases
 from pyacoustics.postprocessing.delay_and_sum import ArrivalData, ArrivalRecord
 from pyacoustics.schema import BellhopConfig
